@@ -1,4 +1,5 @@
-# Every push and pull request: format check, type check and tests on Linux, macOS and Windows.
+# Every push and pull request: format check, type check and tests on Linux, macOS and Windows,
+# and the integration suite against every tested version of each database engine.
 name: CI
 
 on:
@@ -36,6 +37,52 @@ jobs:
           bun-version: ${{ env.BUN_VERSION }}
       - run: bun install --frozen-lockfile
       - run: bun test
+
+  integration:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - engine: postgres
+            version: "13"
+          - engine: postgres
+            version: "18"
+          - engine: mysql
+            version: "8.0"
+          - engine: mysql
+            version: "8.4"
+          - engine: mysql
+            version: "9"
+          - engine: mariadb
+            version: "10.6"
+          - engine: mariadb
+            version: "10.11"
+          - engine: mariadb
+            version: "11.4"
+    name: integration (${{ matrix.engine }} ${{ matrix.version }})
+    runs-on: ubuntu-latest
+    env:
+      PG_VERSION: ${{ matrix.version }}
+      MYSQL_VERSION: ${{ matrix.version }}
+      MARIADB_VERSION: ${{ matrix.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - run: bun install --frozen-lockfile
+      - run: docker compose -f docker-compose-${{ matrix.engine }}.yaml up -d --wait
+      - name: Integration suite
+        run: |
+          # the URLs from the comments at the top of each compose file
+          case "${{ matrix.engine }}" in
+            postgres) export UNISQL_TEST_POSTGRES=postgres://unisql:unisql@localhost:15432/unisql ;;
+            mysql) export UNISQL_TEST_MYSQL=mysql://unisql:unisql@localhost:13306/unisql ;;
+            mariadb) export UNISQL_TEST_MARIADB=mariadb://unisql:unisql@localhost:13307/unisql ;;
+          esac
+          bun test tests/integration
+      - if: failure()
+        run: docker compose -f docker-compose-${{ matrix.engine }}.yaml logs
 
   build:
     runs-on: ubuntu-latest

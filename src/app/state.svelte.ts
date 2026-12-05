@@ -13,7 +13,7 @@ import {
 } from "../core/connections.ts";
 import type { CredentialStore, Credentials } from "../core/credentials.ts";
 import { log } from "../core/log.ts";
-import { driverInfo, getDriver } from "../drivers/index.ts";
+import { catalog, driverInfo, getDriver } from "../drivers/index.ts";
 import {
   isRelational,
   type Cell,
@@ -50,10 +50,6 @@ export interface ConnectionDraft {
   id?: string;
   name: string;
   driver: string;
-  group: string;
-  color: string;
-  readOnly: boolean;
-  production: boolean;
   credentials: CredentialMode;
   options: Record<string, OptionValue>;
   /** Secrets typed into the form; empty fields keep what is already saved. */
@@ -249,7 +245,8 @@ export class AppState {
     return this.keyringAvailable ? "keyring" : "local";
   }
 
-  newDraft(driver = "sqlite"): ConnectionDraft {
+  /** A blank connection; a new one starts on the first engine in the list. */
+  newDraft(driver = catalog[0]!.id): ConnectionDraft {
     const info = driverInfo(driver);
     const options: Record<string, OptionValue> = {};
     for (const field of info?.fields ?? []) {
@@ -259,10 +256,6 @@ export class AppState {
     return {
       name: "",
       driver,
-      group: "",
-      color: "",
-      readOnly: false,
-      production: false,
       credentials: this.defaultCredentialMode(),
       options,
       secrets: {},
@@ -274,10 +267,6 @@ export class AppState {
       id: connection.id,
       name: connection.name,
       driver: connection.driver,
-      group: connection.group ?? "",
-      color: connection.color ?? "",
-      readOnly: connection.readOnly ?? false,
-      production: connection.production ?? false,
       credentials: connection.credentials,
       options: { ...connection.options },
       secrets: {},
@@ -342,10 +331,6 @@ export class AppState {
       id: draft.id ?? newConnectionId(),
       name: draft.name.trim(),
       driver: draft.driver,
-      ...(draft.group.trim() ? { group: draft.group.trim() } : {}),
-      ...(draft.color.trim() ? { color: draft.color.trim() } : {}),
-      ...(draft.readOnly ? { readOnly: true } : {}),
-      ...(draft.production ? { production: true } : {}),
       credentials: draft.credentials,
       options: cleanOptions(draft.options),
     };
@@ -525,7 +510,7 @@ export class AppState {
       const session = await driver.connect({
         options: connection.options,
         credentials,
-        readOnly: connection.readOnly ?? false,
+        readOnly: false,
       });
       this.sessions.set(id, session);
       log.info({
@@ -681,13 +666,11 @@ export class AppState {
 
   /** Opens a table in a new tab and shows its rows. */
   async openTable(connectionId: string, table: TableInfo): Promise<void> {
-    const name =
-      table.schema && table.schema !== "main"
-        ? `${quote(table.schema)}.${quote(table.name)}`
-        : quote(table.name);
+    const session = await this.connect(connectionId);
+    if (!session || !isRelational(session)) return;
     const tab = this.newQueryTab(
       connectionId,
-      `SELECT * FROM ${name};`,
+      `SELECT * FROM ${session.qualifiedName(table)};`,
       table.name,
     );
     if (tab) await this.runQuery(tab.id);
@@ -805,10 +788,6 @@ export class AppState {
   requestExit(): void {
     this.exitRequested = true;
   }
-}
-
-function quote(identifier: string): string {
-  return `"${identifier.replaceAll('"', '""')}"`;
 }
 
 /** Drops empty strings, so cleared fields don't get saved as "". */

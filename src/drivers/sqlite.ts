@@ -40,9 +40,10 @@ export const sqliteDriver: Driver = {
       },
       {
         key: "create",
-        label: "Create the file if it doesn't exist",
+        label: "Create it (no file here yet)",
         type: "boolean",
         default: false,
+        onlyWhenMissing: "path",
       },
     ],
   },
@@ -181,6 +182,12 @@ export class SqliteSession implements RelationalSession {
     } catch (error) {
       throw wrap(error);
     }
+  }
+
+  qualifiedName({ schema, name }: TableRef): string {
+    return schema && schema !== "main"
+      ? `${quoteIdent(schema)}.${quoteIdent(name)}`
+      : quoteIdent(name);
   }
 
   async execute(sql: string): Promise<ResultSet> {

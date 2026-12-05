@@ -34,8 +34,8 @@ listed in the release notes.
 - **Plugins in any language.** A plugin is an executable that speaks JSON-RPC 2.0 over stdin/stdout.
   The TypeScript SDK is optional.
 - **Safe by default.** Saved credentials are always encrypted, whether they go to the OS keyring or
-  the local credential store, and an optional master password protects them further. Connections can
-  be marked read-only or production. Destructive statements ask for confirmation.
+  the local credential store, and an optional master password protects them further. Destructive
+  statements ask for confirmation.
 - **Bun first.** Use Bun's built-in APIs before adding a dependency: `Bun.SQL`, `bun:sqlite`,
   `Bun.RedisClient`, `Bun.secrets`, `Bun.file` / `Bun.write`, `Bun.spawn` for plugins, `Bun.Glob`,
   `Bun.CryptoHasher` for plugin checksums, Web Crypto and Bun's `crypto` module for encryption, and
@@ -193,7 +193,7 @@ from disk. `db.query<Row, Params>()` gives typed, cached prepared statements.
 stays on their machine, but:
 
 - the number of entries kept per connection is capped (a setting)
-- each connection can turn history off, and it is off by default for production connections
+- each connection can turn history off
 - a command clears history for one connection or all of them
 
 ### Logging
@@ -237,7 +237,7 @@ Each milestone ends with a tagged release. A milestone is done when its exit cri
       Windows), created with `0700`; versioned config files with migrations
 - [x] Local database layer on `bun:sqlite`: open with the standard pragmas, `user_version`
       migrations, refuse databases from newer versions
-- [x] Connection manager: create, edit, duplicate, delete, test; group and color connections
+- [x] Connection manager: create, edit, duplicate, delete, test
 - [x] Import connections from URLs (`postgres://`, `mysql://`, `redis://`, `rediss://`,
       `mongodb://`, `mongodb+srv://`, file paths)
 - [x] Saved credentials: choose OS keyring or local SQLite store per connection, or don't save and
@@ -251,7 +251,7 @@ Each milestone ends with a tagged release. A milestone is done when its exit cri
       that logs never contain sensitive data
 - [x] `--version`, `--help`
 - [x] CI on every push: format check, type check, tests
-- [ ] Docker Compose files for local testing, one per engine (`docker-compose-postgres.yaml`,
+- [x] Docker Compose files for local testing, one per engine (`docker-compose-postgres.yaml`,
       `docker-compose-valkey.yaml`, …), each with seed data that covers the engine's types and
       objects. A file is added when work on its driver starts, and CI runs the integration suite
       against all of them
@@ -262,7 +262,7 @@ connect without typing them again.
 
 ### 0.2 — Relational core
 
-- [ ] PostgreSQL, MySQL and MariaDB drivers
+- [x] PostgreSQL, MySQL and MariaDB drivers
 - [ ] Schema explorer tree: databases → schemas → tables / views / routines / triggers → columns,
       keys, indexes; lazy loading, filtering, refresh
 - [ ] Data grid: virtualized rows and columns, streaming and paging, column resize, sort, quick
@@ -272,7 +272,7 @@ connect without typing them again.
 - [ ] One result tab per statement, with row count, timing and affected rows
 - [ ] Cancel a running query
 - [ ] Query history per connection in `state.db`, with full-text search, a size cap, a per-connection
-      off switch (off by default for production) and a clear command
+      off switch and a clear command
 - [ ] Table structure view: columns, types, defaults, keys, indexes, generated DDL
 
 **Exit criteria:** the same explore → query → read workflow works on all four relational engines in
@@ -289,9 +289,7 @@ the integration suite.
 - [ ] Copy cells, rows or columns as TSV, CSV, JSON, Markdown or `INSERT` statements
 - [ ] Export results or whole tables to CSV, JSON, NDJSON and SQL, streamed to disk
 - [ ] Import CSV into a table with column mapping
-- [ ] Read-only connections, enforced with read-only transactions where the engine supports them
-- [ ] Production connections: color in the UI, confirmation for `UPDATE` / `DELETE` without `WHERE`,
-      `DROP` and `TRUNCATE`
+- [ ] Confirmation for `UPDATE` / `DELETE` without `WHERE`, `DROP` and `TRUNCATE`
 
 **Exit criteria:** edit, insert and delete rows on every relational engine, with the changes shown as
 SQL before they run.
@@ -308,7 +306,6 @@ SQL before they run.
       pages with `HSCAN` / `SSCAN` / `ZSCAN` / `LRANGE`
 - [ ] Command console with history, completion of command names and pretty-printed RESP3 replies
 - [ ] Server panel: `INFO` sections, keyspace, clients, slow log
-- [ ] Read-only mode that blocks write commands
 
 **Exit criteria:** browse 1M keys on a local server without the UI freezing, and edit every
 core data type.
@@ -325,7 +322,6 @@ core data type.
       Int64, Binary)
 - [ ] Create and drop indexes
 - [ ] `explain` output for find and aggregate
-- [ ] Read-only mode for MongoDB connections
 
 **Exit criteria:** query, edit and aggregate on a replica set in the integration suite, and a
 document survives an edit round trip with its BSON types intact.
@@ -412,7 +408,6 @@ Released when the 0.9 release candidates have had no blocker bugs for two weeks,
 | Query / command editor |  ✓  |   ✓   |    ✓    |   ✓    |   ✓   |   ✓    |    ✓    |
 | Edit data              |  ✓  |   ✓   |    ✓    |   ✓    |   ✓   |   ✓    |    ✓    |
 | Export                 |  ✓  |   ✓   |    ✓    |   ✓    |   ✓   |   ✓    |    ✓    |
-| Read-only mode         |  ✓  |   ✓   |    ✓    |   ✓    |   ✓   |   ✓    |    ✓    |
 | Transactions           |  ✓  |   ✓   |    ✓    |   ✓    |   —   |   —    |    —    |
 | Explain                |  ✓  |   ✓   |    ✓    |   ✓    |   —   |   —    |    ✓    |
 | Schema / index editing |  ✓  |   ✓   |    ✓    |   ✓    |   —   |   —    | indexes |

@@ -14,6 +14,16 @@ bun run format      # format
 bun check           # type check
 ```
 
+The integration suite (`tests/integration/`) runs against real servers. Each engine has a Docker
+Compose file with seed data; start it and set the URL from the comment at the top of the file:
+
+```sh
+docker compose -f docker-compose-postgres.yaml up -d --wait
+UNISQL_TEST_POSTGRES=postgres://unisql:unisql@localhost:15432/unisql bun test tests/integration
+```
+
+Engines whose `UNISQL_TEST_*` variable isn't set are skipped. CI runs every tested version.
+
 `bun dev` never touches your real data: it sets `UNISQL_DIR=./dev-data` (git-ignored).
 
 ## Bun first

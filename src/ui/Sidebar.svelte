@@ -6,7 +6,6 @@
   import type { TableInfo } from "../drivers/types.ts";
 
   type Item =
-    | { type: "group" }
     | { type: "connection"; id: string }
     | { type: "table"; connectionId: string; table: TableInfo };
 
@@ -30,15 +29,12 @@
         : "";
     const tags = [
       driverInfo(connection.driver)?.name ?? connection.driver,
-      connection.production ? "prod" : "",
-      connection.readOnly ? "ro" : "",
       status,
     ].filter(Boolean);
     return {
       id: `conn:${id}`,
       label: connection.name,
       hint: tags.join(" "),
-      color: connection.color || (connection.production ? "red" : undefined),
       value: { type: "connection", id },
       children: connected
         ? (tables ?? []).map((table) => ({
@@ -54,30 +50,7 @@
     };
   }
 
-  const nodes = $derived.by((): TreeNode<Item>[] => {
-    const top: TreeNode<Item>[] = [];
-    const groups = new Map<string, TreeNode<Item>>();
-    for (const connection of appState.connections) {
-      const node = connectionNode(connection.id);
-      if (!connection.group) {
-        top.push(node);
-        continue;
-      }
-      let group = groups.get(connection.group);
-      if (!group) {
-        group = {
-          id: `group:${connection.group}`,
-          label: connection.group,
-          value: { type: "group" },
-          children: [],
-        };
-        groups.set(connection.group, group);
-        top.push(group);
-      }
-      group.children!.push(node);
-    }
-    return top;
-  });
+  const nodes = $derived(appState.connections.map((c) => connectionNode(c.id)));
 
   // a connection opens when it connects (once, so the user can collapse it again)
   const autoExpanded = new Set<string>();
@@ -93,15 +66,6 @@
       if (!appState.sessions.has(id)) autoExpanded.delete(id);
     if (opened.length)
       expanded = [...expanded.filter((id) => !opened.includes(id)), ...opened];
-  });
-
-  // groups start open
-  $effect(() => {
-    const groupIds = nodes
-      .filter((n) => n.id.startsWith("group:"))
-      .map((n) => n.id);
-    const missing = groupIds.filter((id) => !expanded.includes(id));
-    if (missing.length) expanded = [...expanded, ...missing];
   });
 
   // keep the selected connection in the app state, for commands like edit and delete

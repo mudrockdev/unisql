@@ -31,6 +31,8 @@ export interface FieldSpec {
   default?: OptionValue;
   placeholder?: string;
   secret?: boolean;
+  /** Shown only while the path in the field with this key names a file that doesn't exist. */
+  onlyWhenMissing?: string;
 }
 
 export interface DriverInfo {
@@ -114,6 +116,8 @@ export interface RelationalSession extends Session {
   listSchemas(): Promise<string[]>;
   listTables(schema?: string): Promise<TableInfo[]>;
   listColumns(table: TableRef): Promise<ColumnInfo[]>;
+  /** The table's name as the engine's SQL spells it, quoted and qualified where needed. */
+  qualifiedName(table: TableRef): string;
   /** Runs one statement. */
   execute(sql: string): Promise<ResultSet>;
 }

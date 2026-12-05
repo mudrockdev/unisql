@@ -1,0 +1,23 @@
+# MariaDB for local testing and the integration suite.
+#   docker compose -f docker-compose-mariadb.yaml up -d --wait
+#   UNISQL_TEST_MARIADB=mariadb://unisql:unisql@localhost:13307/unisql bun test tests/integration
+# MARIADB_VERSION picks another tested version (10.6, 10.11, 11).
+services:
+  mariadb:
+    image: mariadb:${MARIADB_VERSION:-11.4}
+    environment:
+      MARIADB_ROOT_PASSWORD: unisql-root
+      MARIADB_USER: unisql
+      MARIADB_PASSWORD: unisql
+      MARIADB_DATABASE: unisql
+    ports:
+      - "13307:3306"
+    volumes:
+      - ./docker/mariadb:/docker-entrypoint-initdb.d:ro
+    tmpfs:
+      - /var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 2s
+      timeout: 5s
+      retries: 60

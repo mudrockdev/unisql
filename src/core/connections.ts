@@ -21,10 +21,6 @@ export interface Connection {
   name: string;
   /** Driver id: `sqlite`, `postgres`, `mysql`, `mariadb`, `redis`, `valkey`, `mongodb`, or a plugin's. */
   driver: string;
-  group?: string;
-  color?: string;
-  readOnly?: boolean;
-  production?: boolean;
   credentials: CredentialMode;
   /** Driver-specific, non-secret settings: host, port, database, user, path, … */
   options: Record<string, OptionValue>;
@@ -69,10 +65,6 @@ export const connectionsFile: VersionedFile<ConnectionsDoc> = {
         id: c.id,
         name: c.name,
         driver: c.driver,
-        ...(typeof c.group === "string" && c.group ? { group: c.group } : {}),
-        ...(typeof c.color === "string" && c.color ? { color: c.color } : {}),
-        ...(c.readOnly === true ? { readOnly: true } : {}),
-        ...(c.production === true ? { production: true } : {}),
         credentials,
         options,
       };

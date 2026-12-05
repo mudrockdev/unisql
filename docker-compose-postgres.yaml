@@ -1,0 +1,22 @@
+# PostgreSQL for local testing and the integration suite.
+#   docker compose -f docker-compose-postgres.yaml up -d --wait
+#   UNISQL_TEST_POSTGRES=postgres://unisql:unisql@localhost:15432/unisql bun test tests/integration
+# PG_VERSION picks another tested version (13 – 18).
+services:
+  postgres:
+    image: postgres:${PG_VERSION:-18}
+    environment:
+      POSTGRES_USER: unisql
+      POSTGRES_PASSWORD: unisql
+      POSTGRES_DB: unisql
+    ports:
+      - "15432:5432"
+    volumes:
+      - ./docker/postgres:/docker-entrypoint-initdb.d:ro
+    tmpfs:
+      - /var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U unisql -d unisql"]
+      interval: 2s
+      timeout: 5s
+      retries: 30

@@ -19,14 +19,7 @@
     {appState.mode === "insert" ? " INSERT " : " NORMAL "}
   </txt>
   {#if connection}
-    <txt
-      color={connection.production ? "red" : undefined}
-      bold={connection.production}
-    >
-      {connection.name}{connection.production
-        ? " [production]"
-        : ""}{connection.readOnly ? " [read-only]" : ""}
-    </txt>
+    <txt>{connection.name}</txt>
     <txt dim>{connected ? "connected" : "not connected"}</txt>
   {/if}
   {#if appState.vaultLocked}

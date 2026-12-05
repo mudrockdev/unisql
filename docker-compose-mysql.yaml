@@ -1,0 +1,28 @@
+# MySQL for local testing and the integration suite.
+#   docker compose -f docker-compose-mysql.yaml up -d --wait
+#   UNISQL_TEST_MYSQL=mysql://unisql:unisql@localhost:13306/unisql bun test tests/integration
+# MYSQL_VERSION picks another tested version (8.0, 8.4, 9.x).
+services:
+  mysql:
+    image: mysql:${MYSQL_VERSION:-8.4}
+    environment:
+      MYSQL_ROOT_PASSWORD: unisql-root
+      MYSQL_USER: unisql
+      MYSQL_PASSWORD: unisql
+      MYSQL_DATABASE: unisql
+    ports:
+      - "13306:3306"
+    volumes:
+      - ./docker/mysql:/docker-entrypoint-initdb.d:ro
+    tmpfs:
+      - /var/lib/mysql
+    healthcheck:
+      # the entrypoint runs the seed on a server without networking first; wait for the real one
+      test:
+        [
+          "CMD-SHELL",
+          "mysql -h 127.0.0.1 -uunisql -punisql -e 'SELECT 1 FROM unisql.seed_done'",
+        ]
+      interval: 2s
+      timeout: 5s
+      retries: 60
