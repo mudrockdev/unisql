@@ -16,7 +16,7 @@ Without Bun, download a single executable for your platform from the
 ## Development
 
 ```sh
-bun run dev     # run, restarting on changes
+bun dev         # run with ./dev-data as the data directory, restarting on changes
 bun start       # run
 bun test        # test
 bun run format  # format the code

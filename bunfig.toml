@@ -1,8 +1,9 @@
+# compile .svelte files for the terminal
+# (top-level keys must come before any [table], or TOML puts them inside it)
+preload = ["mudui/preload"]
+
 [install]
 minimumReleaseAge = "3d"
-
-# compile .svelte files for the terminal
-preload = ["mudui/preload"]
 
 [test]
 preload = ["mudui/preload"]

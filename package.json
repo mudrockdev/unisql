@@ -15,16 +15,18 @@
     "unisql": "dist/unisql.js"
   },
   "files": [
-    "dist/unisql.js"
+    "dist/unisql.js",
+    "dist/workers"
   ],
   "engines": {
     "bun": ">=1.4.5"
   },
   "packageManager": "bun@1.4.5",
   "scripts": {
-    "dev": "bun --watch src/main.ts",
+    "dev": "UNISQL_DIR=./dev-data bun --watch src/main.ts",
     "start": "bun src/main.ts",
     "test": "bun test",
+    "check": "bun check",
     "format": "bun fmt --write .",
     "build:windows": "bun build.ts windows",
     "build:linux": "bun build.ts linux",
@@ -35,6 +37,8 @@
   "devDependencies": {
     "@types/bun": "^1.4.5",
     "mudui": "^0.2.1",
+    "pino": "^10.4.0",
+    "pino-roll": "^4.0.0",
     "svelte": "^5.60.0"
   }
 }

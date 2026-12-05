@@ -29,6 +29,19 @@ if (platform !== "npm" && !(platform in defaults)) {
   process.exit(1);
 }
 
+/**
+ * pino's log transport (pino-roll) runs in a worker thread that loads these files by package name.
+ * A bundle has no node_modules, so they're shipped with it and pino is pointed at them through
+ * `globalThis.__bundlerPathsOverrides`, set in a banner relative to the bundle's own directory.
+ */
+const workers = {
+  "pino-worker": "node_modules/pino/lib/worker.js",
+  "thread-stream-worker": "node_modules/thread-stream/lib/worker.js",
+  "pino-roll": "node_modules/pino-roll/pino-roll.js",
+};
+const overrides = (paths: Record<string, string>) =>
+  `globalThis.__bundlerPathsOverrides = Object.fromEntries(Object.entries(${JSON.stringify(paths)}).map(([k, v]) => [k, import.meta.dir + "/" + v]));`;
+
 const shared = {
   entrypoints: ["./src/main.ts"],
   // compile .svelte files for the terminal, with Svelte's client runtime
@@ -41,20 +54,39 @@ let outfile: string;
 let result: Bun.BuildOutput;
 
 if (platform === "npm") {
-  // everything (mudui, svelte) is bundled, so the package has no runtime dependencies
+  // everything (mudui, svelte, pino) is bundled, so the package has no runtime dependencies;
+  // the log transport's workers go next to it in dist/workers/
   outfile = `dist/${pkg.name}.js`;
+  for (const [name, path] of Object.entries(workers)) {
+    const built = await Bun.build({
+      entrypoints: [`./${path}`],
+      target: "bun",
+      outdir: "dist/workers",
+      naming: `${name}.js`,
+      minify: true,
+    });
+    if (!built.success)
+      throw new AggregateError(built.logs, `building ${path} failed`);
+  }
   result = await Bun.build({
     ...shared,
     target: "bun",
     outdir: "dist",
     naming: `${pkg.name}.js`,
-    banner: "#!/usr/bin/env bun",
+    banner: `#!/usr/bin/env bun\n${overrides(Object.fromEntries(Object.keys(workers).map((n) => [n, `workers/${n}.js`])))}`,
   });
 } else {
   const cpu = arch ?? defaults[platform];
   outfile = `dist/${pkg.name}-${platform}-${cpu}${platform === "windows" ? ".exe" : ""}`;
   result = await Bun.build({
     ...shared,
+    // the workers are embedded at their node_modules paths, under the executable's root
+    entrypoints: [
+      ...shared.entrypoints,
+      ...Object.values(workers).map((p) => `./${p}`),
+    ],
+    naming: "[dir]/[name].[ext]",
+    banner: overrides(workers),
     compile: {
       target: `bun-${platform}-${cpu}` as Bun.Build.CompileTarget,
       outfile,

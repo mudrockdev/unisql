@@ -38,9 +38,9 @@ listed in the release notes.
   be marked read-only or production. Destructive statements ask for confirmation.
 - **Bun first.** Use Bun's built-in APIs before adding a dependency: `Bun.SQL`, `bun:sqlite`,
   `Bun.RedisClient`, `Bun.secrets`, `Bun.file` / `Bun.write`, `Bun.spawn` for plugins, `Bun.Glob`,
-  `Bun.CryptoHasher` for plugin checksums, Web Crypto and Bun's `node:crypto` for encryption, and
+  `Bun.CryptoHasher` for plugin checksums, Web Crypto and Bun's `crypto` module for encryption, and
   `bun test`. A package is added only when Bun has nothing equivalent. At 1.0 that is the MongoDB
-  driver, pino and the UI stack (Svelte, mudui).
+  driver, pino and pino-roll, and the UI stack (Svelte, mudui).
 - **Logs never contain sensitive data.** No credentials, and none of the user's data (see
   [Logging](#logging)).
 - **Single binary, no runtime.** Executables for Linux, macOS and Windows, plus the npm package for
@@ -180,8 +180,10 @@ from disk. `db.query<Row, Params>()` gives typed, cached prepared statements.
 - **Migrations:** an ordered list of SQL strings in the source, applied in one transaction, with the
   version in `PRAGMA user_version`. A database written by a newer unisql is refused with a clear
   error instead of being changed.
-- **`credentials.db`:** `meta` (the wrapped data key, scrypt salt and parameters, whether a master
-  password is set) and `credentials` (connection id, field, nonce, ciphertext, updated at).
+- **`credentials.db`:** `meta` (the data directory id, where the data key is, and with a master
+  password the wrapped data key, scrypt salt and parameters), `credentials` (connection id, nonce,
+  ciphertext of all the connection's secret fields, updated at) and `keyring_entries` (which
+  connections are in the OS keyring, since the keyring can't be listed).
 - **`state.db`:** `history` (connection id, database, text, started at, duration, row count, error
   code) and an FTS5 index over the text, kept in sync with triggers. CI checks that FTS5 is available
   in `bun:sqlite` on Linux, macOS and Windows; if it isn't on one of them, search falls back to
@@ -199,10 +201,11 @@ stays on their machine, but:
 Logs are written with [pino](https://getpino.io) as JSON lines to `logs/` in the
 [data directory](#data-directory). The default level is `info`; `--debug` lowers it to `debug`.
 
-- **Size limit:** log files rotate, and the oldest files are deleted so the log directory stays under
-  **256 MB** by default. The limit is the `logging.maxSize` setting.
-- **In-process writing:** logs go through `pino.destination` and rotation is done by unisql, without
-  pino's worker-thread transports, so logging behaves the same in the compiled executable.
+- **Size limit:** pino's [pino-roll](https://www.npmjs.com/package/pino-roll) transport keeps up to
+  8 files (`unisql.N.log`), each up to 1/8 of the limit, so the log directory stays under **256 MB**
+  by default. The limit is the `logging.maxSize` setting.
+- **Bundling:** the transport runs in a worker thread that loads pino-roll by name. The executable
+  and the npm bundle ship those worker files and point pino at them (`build.ts`).
 
 **Never logged, at any level, including `--debug`:**
 
@@ -227,27 +230,27 @@ Each milestone ends with a tagged release. A milestone is done when its exit cri
 
 ### 0.1 — Foundations
 
-- [ ] App shell: sidebar, tab area, status bar, toasts, dialogs, resize handling
-- [ ] Command system: every action is a named command, reachable from the command palette
-- [ ] Keybinding layer with defaults, modes (normal / insert) and a help overlay
-- [ ] Data directory: `UNISQL_DIR` or `$HOME/.local/share/unisql` (`%LOCALAPPDATA%\unisql` on
+- [x] App shell: sidebar, tab area, status bar, toasts, dialogs, resize handling
+- [x] Command system: every action is a named command, reachable from the command palette
+- [x] Keybinding layer with defaults, modes (normal / insert) and a help overlay
+- [x] Data directory: `UNISQL_DIR` or `$HOME/.local/share/unisql` (`%LOCALAPPDATA%\unisql` on
       Windows), created with `0700`; versioned config files with migrations
-- [ ] Local database layer on `bun:sqlite`: open with the standard pragmas, `user_version`
+- [x] Local database layer on `bun:sqlite`: open with the standard pragmas, `user_version`
       migrations, refuse databases from newer versions
-- [ ] Connection manager: create, edit, duplicate, delete, test; group and color connections
-- [ ] Import connections from URLs (`postgres://`, `mysql://`, `redis://`, `rediss://`,
+- [x] Connection manager: create, edit, duplicate, delete, test; group and color connections
+- [x] Import connections from URLs (`postgres://`, `mysql://`, `redis://`, `rediss://`,
       `mongodb://`, `mongodb+srv://`, file paths)
-- [ ] Saved credentials: choose OS keyring or local SQLite store per connection, or don't save and
+- [x] Saved credentials: choose OS keyring or local SQLite store per connection, or don't save and
       ask on each connect; values encrypted in both stores
-- [ ] Optional master password: set, change, remove, lock on idle; reset flow that clears saved
+- [x] Optional master password: set, change, remove, lock on idle; reset flow that clears saved
       credentials
-- [ ] Move a connection's credentials between the keyring and the local store
-- [ ] Draft of the `Driver` interface and capability model
-- [ ] SQLite driver (no server needed, so it's first): open, list tables, run a query, show rows
-- [ ] Logging with pino: rotation with a 256 MB default limit, `--debug`, redaction, and the CI check
+- [x] Move a connection's credentials between the keyring and the local store
+- [x] Draft of the `Driver` interface and capability model
+- [x] SQLite driver (no server needed, so it's first): open, list tables, run a query, show rows
+- [x] Logging with pino and pino-roll: rotation with a 256 MB default limit, `--debug`, redaction, and the CI check
       that logs never contain sensitive data
-- [ ] `--version`, `--help`
-- [ ] CI on every push: format check, type check, tests
+- [x] `--version`, `--help`
+- [x] CI on every push: format check, type check, tests
 - [ ] Docker Compose files for local testing, one per engine (`docker-compose-postgres.yaml`,
       `docker-compose-valkey.yaml`, …), each with seed data that covers the engine's types and
       objects. A file is added when work on its driver starts, and CI runs the integration suite

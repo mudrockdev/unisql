@@ -1,2 +1,5 @@
 node_modules
 dist
+# bun dev keeps its data here (connections, credentials.db, logs)
+dev-data/*
+!dev-data/.gitkeep
