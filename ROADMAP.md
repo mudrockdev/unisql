@@ -95,26 +95,59 @@ enforcement, TLS, SSH, unix sockets, …). The UI shows only what a driver decla
 - One process per plugin per session, started lazily. The plugin exits when stdin reaches EOF.
   Requests have timeouts. A plugin that crashes is restarted, and its failure stays inside the
   connections that use it.
-- Plugins are found in `$XDG_DATA_HOME/unisql/plugins/` (`%APPDATA%\unisql\plugins\` on Windows).
+- Plugins are found in `plugins/` in the [data directory](#data-directory).
 
-**Storage:** config in `$XDG_CONFIG_HOME/unisql/` (connections, keybindings, themes, settings), state
-in `$XDG_STATE_HOME/unisql/` (history, session, logs; see [Logging](#logging)). Connection files
-never contain credentials.
+### Data directory
 
-**Credentials:** when a connection is saved with credentials (passwords, SSH key passphrases, TLS key
-passwords), unisql asks where to keep them:
+Everything unisql stores lives in one directory:
+
+1. `$UNISQL_DIR`, if set. A relative path is resolved from the current directory.
+2. Otherwise `$HOME/.local/share/unisql` (`%LOCALAPPDATA%\unisql` on Windows).
+
+```sh
+UNISQL_DIR=./unisqldata ./unisql    # try a build without touching your real data
+```
+
+The directory is created with `0700` permissions on first start. The test suite gives each test its
+own `UNISQL_DIR` in a temporary directory.
+
+```
+unisql/
+├── settings.json       settings
+├── connections.json    saved connections, never with credentials in them
+├── keybindings.json    user keybindings
+├── themes/             user themes
+├── queries/            saved queries and snippets, as .sql files
+├── plugins/            installed plugins
+├── credentials.db      encrypted credentials (SQLite)
+├── credentials.key     data key, only when there is no OS keyring and no master password
+├── state.db            query history (SQLite)
+├── session.json        open tabs, editor contents and layout
+└── logs/               pino log files
+```
+
+Settings, connections, keybindings, themes and saved queries are plain files, so they can be edited by
+hand, diffed and kept in dotfiles. Credentials and history are separate databases, so clearing
+history never touches saved credentials. Files that hold credentials or user data (`credentials.db`,
+`credentials.key`, `state.db`, `session.json`) are created with `0600` permissions.
+
+Environment variables all start with `UNISQL_`. Each one is listed in `unisql --help`.
+
+### Credentials
+
+When a connection is saved with credentials (passwords, SSH key passphrases, TLS key passwords),
+unisql asks where to keep them:
 
 - **OS keyring** via `Bun.secrets` (macOS Keychain, Secret Service / libsecret, Windows Credential
   Manager).
-- **Local credential store**, a SQLite database at `$XDG_DATA_HOME/unisql/credentials.db`
-  (`%APPDATA%\unisql\credentials.db` on Windows), created with `0600` permissions.
+- **Local credential store**, `credentials.db` in the data directory.
 
 The user can also choose not to save them and be asked on each connect. Values are encrypted before
 they are written to either store (AES-256-GCM, a fresh nonce per value, the connection id bound as
 associated data):
 
 - **Without a master password**, the data key is random and kept in the OS keyring. If no keyring is
-  available it goes in a `0600` key file next to `credentials.db`, and unisql says that this only
+  available it goes in `credentials.key` next to `credentials.db`, and unisql says that this only
   protects against the database file leaking on its own.
 - **With a master password** (optional, can be set, changed or removed at any time), the data key is
   wrapped with a key derived from the password with scrypt. unisql asks for it once per session, and
@@ -124,26 +157,19 @@ associated data):
 There is no recovery for a forgotten master password: the saved credentials have to be entered
 again.
 
+The OS keyring is shared by every data directory, so keyring entries are named after a random id
+that each data directory gets when it is created. A test run with `UNISQL_DIR=./unisqldata` never
+reads or overwrites the keyring entries of the real data directory.
+
 ### Local databases
 
-unisql keeps its own data in SQLite through `bun:sqlite`. There is no ORM or query builder (Drizzle
-and similar were considered): the schema is a few tables, FTS5 tables, triggers and pragmas need raw
-SQL anyway, and migrations must work inside the compiled executable without reading files from disk.
-`db.query<Row, Params>()` gives typed, cached prepared statements.
-
-| Data                                       | Where                                     | Format       |
-| ------------------------------------------ | ----------------------------------------- | ------------ |
-| Connections, settings, keybindings, themes | `$XDG_CONFIG_HOME/unisql/`                | plain files  |
-| Saved queries and snippets                 | `$XDG_CONFIG_HOME/unisql/` or per project | `.sql` files |
-| Encrypted credentials                      | `$XDG_DATA_HOME/unisql/credentials.db`    | SQLite       |
-| Query history                              | `$XDG_STATE_HOME/unisql/state.db`         | SQLite       |
-| Session restore (tabs, editor contents)    | `$XDG_STATE_HOME/unisql/session.json`     | JSON         |
-
-Anything a user might edit, diff or sync in their dotfiles stays a plain file. Credentials and state
-are separate databases, so clearing history never touches saved credentials.
+`credentials.db` and `state.db` use SQLite through `bun:sqlite`. There is no ORM or query builder
+(Drizzle and similar were considered): the schema is a few tables, FTS5 tables, triggers and pragmas
+need raw SQL anyway, and migrations must work inside the compiled executable without reading files
+from disk. `db.query<Row, Params>()` gives typed, cached prepared statements.
 
 - **Opening:** WAL mode, a `busy_timeout` so several unisql instances can share the files, `STRICT`
-  tables, files created with `0600` permissions.
+  tables.
 - **Migrations:** an ordered list of SQL strings in the source, applied in one transaction, with the
   version in `PRAGMA user_version`. A database written by a newer unisql is refused with a clear
   error instead of being changed.
@@ -163,9 +189,8 @@ stays on their machine, but:
 
 ### Logging
 
-Logs are written with [pino](https://getpino.io) as JSON lines to `$XDG_STATE_HOME/unisql/logs/`
-(`%LOCALAPPDATA%\unisql\logs\` on Windows). The default level is `info`; `--debug` lowers it to
-`debug`.
+Logs are written with [pino](https://getpino.io) as JSON lines to `logs/` in the
+[data directory](#data-directory). The default level is `info`; `--debug` lowers it to `debug`.
 
 - **Size limit:** log files rotate, and the oldest files are deleted so the log directory stays under
   **256 MB** by default. The limit is the `logging.maxSize` setting.
@@ -198,7 +223,8 @@ Each milestone ends with a tagged release. A milestone is done when its exit cri
 - [ ] App shell: sidebar, tab area, status bar, toasts, dialogs, resize handling
 - [ ] Command system: every action is a named command, reachable from the command palette
 - [ ] Keybinding layer with defaults, modes (normal / insert) and a help overlay
-- [ ] Config, state and plugin directories (XDG and Windows paths), versioned config with migrations
+- [ ] Data directory: `UNISQL_DIR` or `$HOME/.local/share/unisql` (`%LOCALAPPDATA%\unisql` on
+      Windows), created with `0700`; versioned config files with migrations
 - [ ] Local database layer on `bun:sqlite`: open with the standard pragmas, `user_version`
       migrations, refuse databases from newer versions
 - [ ] Connection manager: create, edit, duplicate, delete, test; group and color connections
@@ -330,13 +356,13 @@ suite.
 
 - [ ] Schema-aware autocomplete: keywords, tables, columns, aliases, functions
 - [ ] SQL formatter with per-dialect settings
-- [ ] Saved queries and snippets, per connection or global, stored as plain files
+- [ ] Saved queries and snippets, per connection or global, stored as `.sql` files in `queries/`
 - [ ] `EXPLAIN` / `EXPLAIN ANALYZE` shown as an indented plan tree with costs, for PostgreSQL, MySQL,
       MariaDB and SQLite
 - [ ] Table designer: create and alter tables, columns, indexes and foreign keys, with the DDL shown
       before it runs
 - [ ] Open, edit and save `.sql` files; run a file
-- [ ] Customizable keybindings (`keybindings.json`), with a preset that uses vim-style motions
+- [ ] Customizable keybindings in `keybindings.json`, with a preset that uses vim-style motions
 - [ ] Themes: dark and light defaults, a 16-color fallback, `NO_COLOR` support
 - [ ] Session restore: open tabs, editor contents and layout
 
