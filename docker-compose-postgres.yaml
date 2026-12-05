@@ -1,6 +1,9 @@
 # PostgreSQL for local testing and the integration suite.
 #   docker compose -f docker-compose-postgres.yaml up -d --wait
 #   UNISQL_TEST_POSTGRES=postgres://unisql:unisql@localhost:15432/unisql bun test tests/integration
+# The unix socket is shared on the host (Linux only: Docker Desktop can't pass sockets through):
+#   UNISQL_TEST_POSTGRES_SOCKET=/tmp/unisql-sockets/postgres/.s.PGSQL.5432
+# The image trusts local connections, so the socket needs no password.
 # PG_VERSION picks another tested version (13 – 18).
 services:
   postgres:
@@ -13,6 +16,8 @@ services:
       - "15432:5432"
     volumes:
       - ./docker/postgres:/docker-entrypoint-initdb.d:ro
+      # outside the repository: the entrypoint gives the directory to the container's user
+      - /tmp/unisql-sockets/postgres:/var/run/postgresql
     tmpfs:
       - /var/lib/postgresql
     healthcheck:

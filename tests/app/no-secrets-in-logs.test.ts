@@ -48,7 +48,7 @@ test("logs never contain credentials, query text, data or engine messages", asyn
     `SELECT v, '${MARKER}-literal' FROM t`,
   )!;
   await state.runQuery(tab.id);
-  expect(state.results.get(tab.id)!.rows[0]![0]).toBe(`${MARKER}-row`);
+  expect(state.activeResult(tab.id)!.rows[0]![0]).toBe(`${MARKER}-row`);
   tab.sql = `INSERT INTO t VALUES ('${MARKER}-row')`;
   await state.runQuery(tab.id);
   expect(state.activeTab!.error?.message).toContain("UNIQUE");

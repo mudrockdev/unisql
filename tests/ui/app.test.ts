@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { renderTest, type TestRenderer } from "mudui/testing";
+import { Database } from "bun:sqlite";
 import { join } from "path";
 import type { AppState } from "../../src/app/state.svelte.ts";
 import App from "../../src/ui/App.svelte";
@@ -325,4 +326,241 @@ test("→ goes from the engine list to the fields, ← comes back", async () => 
   t.press("ArrowDown"); // PostgreSQL → MySQL
   await settle();
   expect(form()?.driver).toBe("mysql");
+});
+
+test("schema explorer: expand a table, filter by name, clear the filter", async () => {
+  const path = sampleDatabase(join(core.dir.root, "shop.db"), 3);
+  const db = new Database(path);
+  db.run("CREATE INDEX users_name ON users (name)");
+  db.run(
+    "CREATE TRIGGER users_touch AFTER UPDATE ON users BEGIN SELECT 1; END",
+  );
+  db.close();
+  await render(path);
+  let frame = t.frame();
+  expect(frame).toContain("users");
+  expect(frame).toContain("user_names");
+  expect(frame).toContain("Triggers");
+
+  // l expands the table without opening it: columns, then keys and indexes
+  t.press("ArrowDown");
+  t.press("l");
+  await settle();
+  frame = t.frame();
+  expect(frame).toContain("PK integer");
+  expect(frame).toContain("note");
+  expect(frame).toContain("Keys");
+  expect(frame).toContain("Indexes");
+  expect(state.tabs).toHaveLength(0);
+
+  // / filters by name, keeping the matches' parents
+  t.press("/");
+  await settle();
+  expect(state.mode).toBe("insert");
+  t.type("names");
+  await settle();
+  frame = t.frame();
+  expect(frame).toContain("/names");
+  expect(frame).toContain("user_names");
+  expect(frame).not.toContain("Triggers");
+  expect(frame).not.toContain("PK integer");
+
+  // Enter keeps the filter and goes back to the tree; Escape in the filter clears it
+  t.press("Enter");
+  await settle();
+  expect(state.mode).toBe("normal");
+  expect(t.frame()).toContain("/names");
+  t.press("/");
+  await settle();
+  t.press("Escape");
+  await settle();
+  frame = t.frame();
+  expect(frame).not.toContain("/names");
+  expect(frame).toContain("Triggers");
+  expect(frame).toContain("PK integer");
+});
+
+/** Opens a SQLite file and a query tab with `sql`, with the editor focused. */
+async function queryTab(sql: string, rows = 30) {
+  const path = sampleDatabase(join(core.dir.root, "q.db"), rows);
+  await render(path);
+  t.press("t");
+  await settle();
+  t.type(sql);
+  await settle();
+}
+
+test("editor: F5 runs the statement under the cursor, shift+F5 runs them all", async () => {
+  await queryTab("SELECT 'first' AS a;\nSELECT 'second' AS b;");
+  expect(state.mode).toBe("insert");
+  // the cursor is at the end: the second statement
+  t.press("f5");
+  await settle();
+  let frame = t.frame();
+  expect(frame).toContain("second");
+  expect(frame).not.toContain("first ");
+  expect(state.resultsOf()).toHaveLength(1);
+
+  // up a line: the first one
+  t.press("ArrowUp");
+  t.press("f5");
+  await settle();
+  expect(state.activeResult()!.sql).toBe("SELECT 'first' AS a");
+
+  t.press("shift+f5");
+  await settle();
+  frame = t.frame();
+  expect(state.resultsOf()).toHaveLength(2);
+  expect(frame).toContain("1: SELECT 'first'");
+  expect(frame).toContain("2: SELECT 'second");
+  expect(frame).toContain("{ } switch");
+});
+
+test("editor: selection, typing over it, undo", async () => {
+  await queryTab("SELECT 1");
+  const tab = state.activeTab!;
+  t.press("shift+ArrowLeft");
+  expect(tab.selection).toEqual({ start: 7, end: 8 });
+  t.type("42");
+  expect(tab.sql).toBe("SELECT 42");
+  expect(tab.selection).toBeNull();
+  t.press("ctrl+z");
+  expect(tab.sql).toBe("SELECT 1");
+  t.press("ctrl+y");
+  expect(tab.sql).toBe("SELECT 42");
+  // Enter keeps the indentation
+  t.press("Home", "Home");
+  t.type("  ");
+  t.press("End", "Enter");
+  t.type("x");
+  expect(tab.sql).toBe("  SELECT 42\n  x");
+  t.press("alt+a");
+  t.press("Backspace");
+  expect(tab.sql).toBe("");
+});
+
+test("grid: sort, filter, cell and row detail", async () => {
+  await queryTab("SELECT id, name, note FROM users WHERE id <= 12", 12);
+  t.press("f5");
+  await settle();
+  t.press("Escape"); // leave the editor for the results
+  await settle();
+  expect(state.mode).toBe("normal");
+
+  // s on the first column sorts it (on the rows read so far)
+  t.press("s");
+  t.press("s");
+  await settle();
+  expect(state.activeResult()!.sort).toEqual({ column: 0, descending: true });
+  let frame = t.frame();
+  expect(frame).toContain("id ▼");
+  expect(frame.indexOf("user 12")).toBeLessThan(frame.indexOf("user 11"));
+
+  // / filters
+  t.press("/");
+  await settle();
+  t.type("user 1");
+  await settle();
+  frame = t.frame();
+  expect(state.activeResult()!.filter).toBe("user 1");
+  expect(frame).toContain("user 10");
+  expect(frame).not.toContain("user 9");
+  t.press("Enter");
+  await settle();
+
+  // Enter shows the cell, v the row
+  t.press("l"); // name column
+  t.press("Enter");
+  await settle();
+  expect(state.overlay?.kind).toBe("cell");
+  frame = t.frame();
+  expect(frame).toContain("name · TEXT");
+  t.press("Escape");
+  await settle();
+  t.press("v");
+  await settle();
+  expect(state.overlay?.kind).toBe("row");
+  expect(t.frame()).toContain("note");
+  t.press("Escape");
+  await settle();
+  expect(state.overlay).toBeNull();
+});
+
+test("s in the explorer opens the table's structure", async () => {
+  const path = sampleDatabase(join(core.dir.root, "s.db"), 3);
+  await render(path);
+  t.press("ArrowDown"); // users
+  t.press("s");
+  await settle();
+  const frame = t.frame();
+  expect(state.activeTab?.kind).toBe("structure");
+  expect(frame).toContain("users (structure)");
+  expect(frame).toContain("Columns");
+  expect(frame).toContain("PRIMARY KEY (id)");
+  expect(frame).toContain("CREATE TABLE users");
+});
+
+test("H opens the history; Enter puts the statement into the editor", async () => {
+  await queryTab("SELECT 'from history' AS h");
+  t.press("f5");
+  await settle();
+  t.press("Escape");
+  await settle();
+  t.press("H");
+  await settle();
+  let frame = t.frame();
+  expect(frame).toContain("History");
+  expect(frame).toContain("SELECT 'from history' AS h");
+  t.type("nothing-like-this");
+  await settle();
+  expect(t.frame()).toContain("Nothing matches");
+  t.press("ctrl+u");
+  t.type("hist");
+  await settle();
+  t.press("Enter");
+  await settle();
+  expect(state.overlay).toBeNull();
+  expect(state.activeTab!.sql).toBe(
+    "SELECT 'from history' AS h;\n\nSELECT 'from history' AS h",
+  );
+  frame = t.frame();
+  expect(frame).toContain("INSERT");
+});
+
+test("a detected socket shows up as an engine and saves without a password", async () => {
+  const dir = join(core.dir.root, "pg");
+  (await import("fs")).mkdirSync(dir);
+  const server = Bun.listen({
+    unix: join(dir, ".s.PGSQL.5432"),
+    socket: { data() {} },
+  });
+  try {
+    core.socketCandidates = { postgresDirs: [dir], mysqlPaths: [] };
+    await render();
+    expect(t.frame()).toContain("Found on this machine: PostgreSQL (Socket)");
+    t.press("n");
+    await settle();
+    let frame = t.frame();
+    expect(frame).toContain("❯ PostgreSQL ");
+    expect(frame).toContain("  PostgreSQL (Socket)");
+    // name → engine list: the socket comes after the seven engines
+    t.press("Tab", "End");
+    await settle();
+    frame = t.frame();
+    expect(frame).toContain("Socket");
+    expect(frame).toContain(".s.PGSQL.54"); // the path, scrolled to its end
+    expect(frame).not.toContain("Password");
+    expect(frame).not.toContain("Save credentials in");
+    t.press("ctrl+s");
+    await settle();
+    const [saved] = state.connections;
+    expect(saved).toMatchObject({
+      name: "PostgreSQL (Socket)",
+      driver: "postgres-socket",
+      credentials: "ask",
+      options: { socket: join(dir, ".s.PGSQL.5432") },
+    });
+  } finally {
+    server.stop();
+  }
 });

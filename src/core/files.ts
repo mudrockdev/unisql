@@ -1,6 +1,19 @@
 // fs only for what Bun has no API for: creating a file or directory with a mode
-// (Bun.write ignores `mode` as of Bun 1.4.5), and rename.
+// (Bun.write ignores `mode` as of Bun 1.4.5), rename, and listing sockets (Bun.Glob skips them).
 import { closeSync, mkdirSync, openSync, renameSync } from "fs";
+import { readdir } from "fs/promises";
+
+/**
+ * Names in a directory, sockets included: `Bun.Glob` leaves sockets out (Bun 1.4.5). Empty when
+ * the directory can't be read.
+ */
+export async function listDirectory(path: string): Promise<string[]> {
+  try {
+    return await readdir(path);
+  } catch {
+    return [];
+  }
+}
 
 /** Creates a directory (and parents) with 0700 permissions if it is missing. */
 export function ensurePrivateDir(path: string): void {

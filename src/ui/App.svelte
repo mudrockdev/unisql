@@ -17,10 +17,13 @@
   import { AppState, type Focus, type UiPort } from "../app/state.svelte.ts";
   import { log } from "../core/log.ts";
   import ConnectionForm from "./ConnectionForm.svelte";
+  import DetailOverlay from "./DetailOverlay.svelte";
   import HelpOverlay from "./HelpOverlay.svelte";
+  import HistoryOverlay from "./HistoryOverlay.svelte";
   import QueryView from "./QueryView.svelte";
   import Sidebar from "./Sidebar.svelte";
   import StatusBar from "./StatusBar.svelte";
+  import StructureView from "./StructureView.svelte";
 
   let {
     core,
@@ -139,6 +142,7 @@
   onMount(() => {
     const timer = setInterval(() => appState.lockIfIdle(), 30_000);
     if (target) appState.openTarget(target);
+    void appState.detectSockets();
     return () => clearInterval(timer);
   });
 </script>
@@ -159,7 +163,11 @@
       {#if appState.activeTab}
         <Tabs items={tabItems} bind:value={appState.activeTabId} />
         {#key appState.activeTab.id}
-          <QueryView {appState} tab={appState.activeTab} />
+          {#if appState.activeTab.kind === "structure"}
+            <StructureView {appState} tab={appState.activeTab} />
+          {:else}
+            <QueryView {appState} tab={appState.activeTab} />
+          {/if}
         {/key}
       {:else}
         <box padding="1 2" gap={1}>
@@ -169,6 +177,14 @@
               >Press <txt color="yellow">n</txt> to add a connection, or
               <txt color="yellow">i</txt> to import a URL or SQLite file.</txt
             >
+            {#if appState.sockets.length}
+              <txt
+                >Found on this machine: {appState.sockets
+                  .map((s) => s.label)
+                  .join(", ")}. Pick it in the new connection form, no password
+                needed.</txt
+              >
+            {/if}
           {:else}
             <txt
               >Pick a connection and press <txt color="yellow">Enter</txt> to
@@ -193,6 +209,10 @@
     <HelpOverlay {commands} {keymap} onclose={closeOverlay} />
   {:else if appState.overlay?.kind === "connection-form"}
     <ConnectionForm {appState} draft={appState.overlay.draft} />
+  {:else if appState.overlay?.kind === "history"}
+    <HistoryOverlay {appState} onclose={closeOverlay} />
+  {:else if appState.overlay?.kind === "cell" || appState.overlay?.kind === "row"}
+    <DetailOverlay detail={appState.overlay} onclose={closeOverlay} />
   {/if}
 
   <Toaster />

@@ -12,18 +12,33 @@ import {
   type OptionValue,
 } from "../core/connections.ts";
 import type { CredentialStore, Credentials } from "../core/credentials.ts";
+import type { HistoryEntry } from "../core/history.ts";
 import { log } from "../core/log.ts";
 import { catalog, driverInfo, getDriver } from "../drivers/index.ts";
+import { detectSockets, type DetectedSocket } from "../drivers/sockets.ts";
 import {
   isRelational,
   type Cell,
+  type ColumnInfo,
   type DriverInfo,
+  type IndexInfo,
+  type KeyInfo,
   type ResultColumn,
   type ResultSet,
+  type RelationalSession,
   type Session,
   type TableInfo,
+  type TableRef,
 } from "../drivers/types.ts";
 import type { Core } from "./core.ts";
+import { splitStatements, statementAt, type Statement } from "./sql.ts";
+import {
+  Explorer,
+  nodeId,
+  parseNodeId,
+  tableKey,
+  type TableDetails,
+} from "./explorer.svelte.ts";
 
 export interface UiPort {
   prompt(
@@ -54,33 +69,76 @@ export interface ConnectionDraft {
   options: Record<string, OptionValue>;
   /** Secrets typed into the form; empty fields keep what is already saved. */
   secrets: Credentials;
+  /** Keep query history for this connection. */
+  history: boolean;
 }
 
+export interface QueryError {
+  message: string;
+  code?: string;
+}
+
+/** The result of one statement of a run. Values are replaced, never mutated, so rows aren't proxied. */
 export interface ResultView {
+  id: string;
+  /** Position in the run, from 1. */
+  index: number;
+  /** The statement. */
+  sql: string;
+  status: "running" | "done" | "error" | "cancelled";
   columns: ResultColumn[];
   rows: Cell[][];
+  /** All rows have been read. */
   done: boolean;
   affectedRows: number | null;
   durationMs: number;
   loading: boolean;
+  error: QueryError | null;
+  /** Set when the statement is the `SELECT` of a table opened from the explorer: sorting then re-queries. */
+  table?: TableRef;
+  /** Sort by a column. On a table it is done by the server, otherwise on the rows read so far. */
+  sort: { column: number; descending: boolean } | null;
+  /** Shows only the rows read so far with a cell that contains this (case-insensitive). */
+  filter: string;
+}
+
+export interface TableStructure {
+  columns: ColumnInfo[];
+  keys: KeyInfo[];
+  indexes: IndexInfo[];
+  ddl: string;
 }
 
 export interface QueryTab {
   id: string;
   connectionId: string;
+  kind: "query" | "structure";
   title: string;
   sql: string;
+  /** Editor cursor, as an offset into `sql`. */
+  cursor: number;
+  /** Selected text in the editor, as offsets; null when nothing is selected. */
+  selection: { start: number; end: number } | null;
   running: boolean;
-  error: { message: string; code?: string } | null;
+  /** The error that stopped the last run. */
+  error: QueryError | null;
+  /** Results of the last run, one per statement that ran. */
+  resultIds: string[];
+  activeResultId: string | null;
+  /** The table, for structure tabs and tabs opened from the explorer. */
+  table?: TableRef;
 }
 
 export type Overlay =
   | { kind: "palette" }
   | { kind: "help" }
   | { kind: "connection-form"; draft: ConnectionDraft }
+  | { kind: "history" }
+  | { kind: "cell"; column: ResultColumn; value: Cell }
+  | { kind: "row"; columns: ResultColumn[]; row: Cell[] }
   | null;
 
-export type Focus = "sidebar" | "editor" | "results";
+export type Focus = "sidebar" | "filter" | "editor" | "results";
 
 /** Rows fetched per page of a result. */
 export const PAGE_SIZE = 500;
@@ -90,25 +148,44 @@ export class AppState {
   /** Connected sessions by connection id. Class instances, so not deeply reactive. */
   readonly sessions = new SvelteMap<string, Session>();
   readonly connecting = new SvelteSet<string>();
-  /** Tables and views per connected connection. */
-  readonly explorer = new SvelteMap<string, TableInfo[]>();
+  /** Schema explorer data per connected connection. */
+  readonly explorer = new SvelteMap<string, Explorer>();
+  /** Ids of the expanded explorer nodes; kept across reconnects. */
+  explorerExpanded = $state<string[]>([]);
+  /** Narrows the explorer to objects whose name contains this (case-insensitive). */
+  explorerFilter = $state("");
+  /** The filter input is shown while open or while a filter is set. */
+  explorerFilterOpen = $state(false);
   tabs = $state<QueryTab[]>([]);
   activeTabId = $state<string | null>(null);
-  /** Results per tab id; values are replaced, never mutated, so rows aren't proxied. */
+  /** Results by result id. */
   readonly results = new SvelteMap<string, ResultView>();
+  /** Structure tabs' contents by tab id. */
+  readonly structures = new SvelteMap<
+    string,
+    TableStructure | { error: string } | null
+  >();
   overlay = $state<Overlay>(null);
+  /** Explorer node under the cursor. */
+  explorerSelected = $state<string | undefined>(undefined);
   /** Connection highlighted in the sidebar. */
   selectedConnectionId = $state<string | null>(null);
   /** Which part of the screen should have focus; the shell moves focus when this changes. */
   focus = $state<{ target: Focus; seq: number }>({ target: "sidebar", seq: 0 });
   /** `insert` while a text editor has focus. */
   mode = $state<"normal" | "insert">("normal");
+  /** Database servers found on local unix sockets, offered as "(Socket)" engines. */
+  sockets = $state<DetectedSocket[]>([]);
   vaultLocked = $state(false);
   hasMasterPassword = $state(false);
   exitRequested = $state(false);
 
+  /** Open result sets by result id, for reading more rows. */
   #resultSets = new Map<string, ResultSet>();
+  /** Tabs whose run should stop. */
+  #cancelled = new Set<string>();
   #tabCounter = 0;
+  #resultCounter = 0;
   #lastActivity = Date.now();
 
   constructor(
@@ -117,11 +194,30 @@ export class AppState {
   ) {
     this.connections = [...core.connections.list()];
     this.selectedConnectionId = this.connections[0]?.id ?? null;
+    if (this.selectedConnectionId)
+      this.explorerSelected = nodeId("conn", this.selectedConnectionId);
     this.#syncVault();
   }
 
   get activeTab(): QueryTab | undefined {
     return this.tabs.find((t) => t.id === this.activeTabId);
+  }
+
+  /** The results of a tab's last run, in order. */
+  resultsOf(tabId = this.activeTabId): ResultView[] {
+    const tab = this.tabs.find((t) => t.id === tabId);
+    return (tab?.resultIds ?? []).flatMap((id) => {
+      const view = this.results.get(id);
+      return view ? [view] : [];
+    });
+  }
+
+  /** The result shown in a tab. */
+  activeResult(tabId = this.activeTabId): ResultView | undefined {
+    const tab = this.tabs.find((t) => t.id === tabId);
+    return tab?.activeResultId
+      ? this.results.get(tab.activeResultId)
+      : undefined;
   }
 
   get selectedConnection(): Connection | undefined {
@@ -259,7 +355,31 @@ export class AppState {
       credentials: this.defaultCredentialMode(),
       options,
       secrets: {},
+      history: true,
     };
+  }
+
+  /** Looks for local database sockets again. */
+  async detectSockets(): Promise<DetectedSocket[]> {
+    try {
+      this.sockets = await detectSockets(this.core.socketCandidates);
+    } catch (error) {
+      log.warn({ event: "sockets.detect.failed", err: error });
+      this.sockets = [];
+    }
+    log.debug({ event: "sockets.detected", count: this.sockets.length });
+    return this.sockets;
+  }
+
+  /** A new connection through a detected socket: nothing to fill in but the name. */
+  socketDraft(socket: DetectedSocket): ConnectionDraft {
+    const draft = this.newDraft(socket.driver);
+    draft.options.socket = socket.path;
+    draft.credentials = "ask";
+    const port = /^port (\d+)$/.exec(socket.detail)?.[1];
+    draft.name =
+      port && port !== "5432" ? `${socket.label} ${port}` : socket.label;
+    return draft;
   }
 
   draftFor(connection: Connection): ConnectionDraft {
@@ -270,11 +390,14 @@ export class AppState {
       credentials: connection.credentials,
       options: { ...connection.options },
       secrets: {},
+      history: connection.history !== false,
     };
   }
 
   openConnectionForm(draft: ConnectionDraft = this.newDraft()): void {
     this.overlay = { kind: "connection-form", draft };
+    // a new connection may want a socket that appeared since the last look
+    if (!draft.id) void this.detectSockets();
   }
 
   editConnection(id = this.selectedConnectionId): void {
@@ -327,12 +450,15 @@ export class AppState {
       return null;
     }
     const previous = draft.id ? this.core.connections.get(draft.id) : undefined;
+    // an engine without secret fields (SQLite, sockets) has nothing to keep
+    const hasSecrets = driverInfo(draft.driver)!.fields.some((f) => f.secret);
     const connection: Connection = {
       id: draft.id ?? newConnectionId(),
       name: draft.name.trim(),
       driver: draft.driver,
-      credentials: draft.credentials,
+      credentials: hasSecrets ? draft.credentials : "ask",
       options: cleanOptions(draft.options),
+      ...(draft.history === false ? { history: false } : {}),
     };
     const secrets = Object.fromEntries(
       Object.entries(draft.secrets).filter(([, v]) => v !== ""),
@@ -518,7 +644,7 @@ export class AppState {
         connectionId: id,
         driver: connection.driver,
       });
-      await this.refreshExplorer(id);
+      await this.#openExplorer(id, session);
       return session;
     } catch (error) {
       log.warn({
@@ -542,7 +668,7 @@ export class AppState {
     const session = this.sessions.get(id);
     if (!session) return;
     for (const tab of this.tabs.filter((t) => t.connectionId === id))
-      this.#closeResult(tab.id);
+      this.#closeResults(tab);
     this.sessions.delete(id);
     this.explorer.delete(id);
     try {
@@ -557,18 +683,192 @@ export class AppState {
     for (const id of [...this.sessions.keys()]) await this.disconnect(id);
   }
 
-  async refreshExplorer(id: string): Promise<void> {
+  // --- schema explorer
+
+  #relational(id: string): RelationalSession | null {
     const session = this.sessions.get(id);
-    if (!session || !isRelational(session)) return;
+    return session && isRelational(session) ? session : null;
+  }
+
+  async #openExplorer(id: string, session: Session): Promise<void> {
+    if (!isRelational(session)) return;
+    const explorer = new Explorer();
+    this.explorer.set(id, explorer);
     try {
-      const tables: TableInfo[] = [];
-      for (const schema of await session.listSchemas())
-        tables.push(...(await session.listTables(schema)));
-      this.explorer.set(id, tables);
+      explorer.schemas = await session.listSchemas();
     } catch (error) {
-      log.warn({ event: "explorer.failed", connectionId: id, err: error });
-      this.ui.error((error as Error).message, "Can't list tables");
+      this.#explorerFailed(id, error, "Can't list schemas");
+      return;
     }
+    this.setExpanded(nodeId("conn", id), true);
+    await this.loadExplorerNodes(this.explorerExpanded);
+  }
+
+  setExpanded(id: string, open: boolean): void {
+    const has = this.explorerExpanded.includes(id);
+    if (open && !has) this.explorerExpanded = [...this.explorerExpanded, id];
+    else if (!open && has)
+      this.explorerExpanded = this.explorerExpanded.filter((x) => x !== id);
+    if (open) {
+      // expanding again retries a failed load
+      const ref = parseNodeId(id);
+      this.explorer.get(ref?.connectionId ?? "")?.failed.delete(id);
+    }
+  }
+
+  /** Loads what the given (expanded) nodes need and isn't loaded yet. */
+  async loadExplorerNodes(ids: readonly string[]): Promise<void> {
+    const loads: Promise<void>[] = [];
+    for (const id of ids) {
+      const ref = parseNodeId(id);
+      const explorer = ref && this.explorer.get(ref.connectionId);
+      if (!ref || !explorer) continue;
+      if (ref.kind === "conn" && explorer.flat)
+        loads.push(this.loadSchema(ref.connectionId, explorer.schemas[0]!));
+      else if (ref.kind === "schema")
+        loads.push(this.loadSchema(ref.connectionId, String(ref.path[0])));
+      else if (ref.kind === "table")
+        loads.push(
+          this.loadTable(ref.connectionId, {
+            schema: String(ref.path[0]),
+            name: String(ref.path[1]),
+          }),
+        );
+    }
+    await Promise.all(loads);
+  }
+
+  /** A schema's tables, views, routines and triggers, unless already loaded. */
+  async loadSchema(
+    connectionId: string,
+    schema: string,
+    force = false,
+  ): Promise<void> {
+    const explorer = this.explorer.get(connectionId);
+    const session = this.#relational(connectionId);
+    const id = nodeId("schema", connectionId, schema);
+    if (!explorer || !session || explorer.loading.has(id)) return;
+    if (!force && (explorer.objects.has(schema) || explorer.failed.has(id)))
+      return;
+    const capabilities = driverInfo(
+      this.connection(connectionId)?.driver ?? "",
+    )?.capabilities;
+    explorer.loading.add(id);
+    try {
+      const tables = await session.listTables(schema);
+      const routines = capabilities?.routines
+        ? await session.listRoutines(schema)
+        : [];
+      const triggers = capabilities?.triggers
+        ? await session.listTriggers(schema)
+        : [];
+      if (this.explorer.get(connectionId) !== explorer) return;
+      explorer.objects.set(schema, { tables, routines, triggers });
+      explorer.failed.delete(id);
+    } catch (error) {
+      explorer.failed.add(id);
+      this.#explorerFailed(connectionId, error, "Can't list tables");
+    } finally {
+      explorer.loading.delete(id);
+    }
+  }
+
+  /** A table's columns, keys and indexes, unless already loaded. */
+  async loadTable(
+    connectionId: string,
+    table: TableRef,
+    force = false,
+  ): Promise<void> {
+    const explorer = this.explorer.get(connectionId);
+    const session = this.#relational(connectionId);
+    const id = nodeId("table", connectionId, table.schema ?? "", table.name);
+    const key = tableKey(table);
+    if (!explorer || !session || explorer.loading.has(id)) return;
+    if (!force && (explorer.details.has(key) || explorer.failed.has(id)))
+      return;
+    explorer.loading.add(id);
+    try {
+      const details: TableDetails = {
+        columns: await session.listColumns(table),
+        keys: await session.listKeys(table),
+        indexes: await session.listIndexes(table),
+      };
+      if (this.explorer.get(connectionId) !== explorer) return;
+      explorer.details.set(key, details);
+      explorer.failed.delete(id);
+    } catch (error) {
+      explorer.failed.add(id);
+      this.#explorerFailed(connectionId, error, "Can't read the table");
+    } finally {
+      explorer.loading.delete(id);
+    }
+  }
+
+  #explorerFailed(connectionId: string, error: unknown, title: string): void {
+    log.warn({ event: "explorer.failed", connectionId, err: error });
+    this.ui.error((error as Error).message, title);
+  }
+
+  /**
+   * Reloads the schema list, and the schemas and tables that are expanded, in place. What is
+   * loaded but collapsed is dropped and loads again when it is expanded.
+   */
+  async refreshExplorer(id: string): Promise<void> {
+    const explorer = this.explorer.get(id);
+    const session = this.#relational(id);
+    if (!explorer || !session) return;
+    try {
+      explorer.schemas = await session.listSchemas();
+    } catch (error) {
+      this.#explorerFailed(id, error, "Can't list schemas");
+      return;
+    }
+    explorer.failed.clear();
+    const open = new Set(this.explorerExpanded);
+    const schemas = new Set(explorer.schemas);
+    const schemaOpen = (schema: string) =>
+      schemas.has(schema) &&
+      ((explorer.flat && open.has(nodeId("conn", id))) ||
+        open.has(nodeId("schema", id, schema)) ||
+        this.explorerFilter !== "");
+    for (const schema of [...explorer.objects.keys()])
+      if (!schemaOpen(schema)) explorer.objects.delete(schema);
+    for (const schema of explorer.schemas)
+      if (explorer.objects.has(schema)) await this.loadSchema(id, schema, true);
+
+    const tables = new Set(
+      [...explorer.objects.values()].flatMap((o) => o.tables.map(tableKey)),
+    );
+    for (const key of [...explorer.details.keys()]) {
+      const [schema, name] = JSON.parse(key) as [string, string];
+      if (tables.has(key) && open.has(nodeId("table", id, schema, name)))
+        await this.loadTable(id, { schema, name }, true);
+      else explorer.details.delete(key);
+    }
+    // schemas that are expanded but weren't loaded (new, or failed before)
+    await this.loadExplorerNodes(this.explorerExpanded);
+  }
+
+  openExplorerFilter(): void {
+    this.explorerFilterOpen = true;
+    this.focusOn("filter");
+  }
+
+  clearExplorerFilter(): void {
+    this.explorerFilterOpen = false;
+    void this.setExplorerFilter("");
+  }
+
+  /** Sets the explorer filter; a filter looks in every schema, so they are all loaded. */
+  async setExplorerFilter(text: string): Promise<void> {
+    this.explorerFilter = text;
+    if (!text) return;
+    await Promise.all(
+      [...this.explorer.entries()].map(async ([id, explorer]) => {
+        for (const schema of explorer.schemas)
+          await this.loadSchema(id, schema);
+      }),
+    );
   }
 
   /** Tests the form's settings without saving them. */
@@ -636,10 +936,15 @@ export class AppState {
     const tab: QueryTab = {
       id: `tab-${++this.#tabCounter}`,
       connectionId,
+      kind: "query",
       title: title ?? `Query ${this.#tabCounter}`,
       sql,
+      cursor: 0,
+      selection: null,
       running: false,
       error: null,
+      resultIds: [],
+      activeResultId: null,
     };
     this.tabs.push(tab);
     this.activeTabId = tab.id;
@@ -650,7 +955,9 @@ export class AppState {
     if (!id) return;
     const index = this.tabs.findIndex((t) => t.id === id);
     if (index === -1) return;
-    this.#closeResult(id);
+    this.#closeResults(this.tabs[index]!);
+    this.#cancelled.delete(id);
+    this.structures.delete(id);
     this.tabs.splice(index, 1);
     if (this.activeTabId === id)
       this.activeTabId =
@@ -664,50 +971,228 @@ export class AppState {
       this.tabs[(index + step + this.tabs.length) % this.tabs.length]!.id;
   }
 
+  /** Shows the next or previous result of the active tab's run. */
+  cycleResult(step: 1 | -1): void {
+    const tab = this.activeTab;
+    if (!tab || tab.resultIds.length === 0) return;
+    const index = tab.resultIds.indexOf(tab.activeResultId ?? "");
+    const count = tab.resultIds.length;
+    tab.activeResultId = tab.resultIds[(index + step + count) % count]!;
+  }
+
+  /** The SQL that shows a table's rows, sorted by a column when given. */
+  #tableSelect(
+    session: RelationalSession,
+    table: TableRef,
+    sort: { column: string; descending: boolean } | null = null,
+  ): string {
+    const order = sort
+      ? ` ORDER BY ${session.quoteIdent(sort.column)}${sort.descending ? " DESC" : ""}`
+      : "";
+    return `SELECT * FROM ${session.qualifiedName(table)}${order}`;
+  }
+
   /** Opens a table in a new tab and shows its rows. */
-  async openTable(connectionId: string, table: TableInfo): Promise<void> {
+  async openTable(connectionId: string, table: TableRef): Promise<void> {
     const session = await this.connect(connectionId);
     if (!session || !isRelational(session)) return;
     const tab = this.newQueryTab(
       connectionId,
-      `SELECT * FROM ${session.qualifiedName(table)};`,
+      `${this.#tableSelect(session, table)};`,
       table.name,
     );
-    if (tab) await this.runQuery(tab.id);
+    if (!tab) return;
+    tab.table = { schema: table.schema, name: table.name };
+    await this.runQuery(tab.id, "all");
   }
 
-  #closeResult(tabId: string): void {
-    this.#resultSets.get(tabId)?.close();
-    this.#resultSets.delete(tabId);
-    this.results.delete(tabId);
+  /** Opens a table's structure: columns, keys, indexes and its DDL. */
+  async openStructure(connectionId: string, table: TableRef): Promise<void> {
+    const existing = this.tabs.find(
+      (t) =>
+        t.kind === "structure" &&
+        t.connectionId === connectionId &&
+        t.table?.schema === table.schema &&
+        t.table?.name === table.name,
+    );
+    if (existing) {
+      this.activeTabId = existing.id;
+      return;
+    }
+    const session = await this.connect(connectionId);
+    if (!session || !isRelational(session)) return;
+    const tab = this.newQueryTab(connectionId, "", `${table.name} (structure)`);
+    if (!tab) return;
+    tab.kind = "structure";
+    tab.table = { schema: table.schema, name: table.name };
+    await this.loadStructure(tab.id);
   }
 
-  async runQuery(tabId = this.activeTabId): Promise<void> {
+  async loadStructure(tabId = this.activeTabId): Promise<void> {
     const tab = this.tabs.find((t) => t.id === tabId);
-    if (!tab || tab.running) return;
-    const sql = tab.sql.trim();
-    if (!sql) return;
+    if (!tab || tab.kind !== "structure" || !tab.table) return;
+    const session = this.#relational(tab.connectionId);
+    if (!session) return;
+    this.structures.set(tab.id, null);
+    try {
+      const structure: TableStructure = {
+        columns: await session.listColumns(tab.table),
+        keys: await session.listKeys(tab.table),
+        indexes: await session.listIndexes(tab.table),
+        ddl: await session.tableDdl(tab.table),
+      };
+      if (this.tabs.some((t) => t.id === tab.id))
+        this.structures.set(tab.id, structure);
+    } catch (error) {
+      log.warn({
+        event: "structure.failed",
+        connectionId: tab.connectionId,
+        err: error,
+      });
+      this.structures.set(tab.id, { error: (error as Error).message });
+    }
+  }
+
+  /** The table under the cursor in the explorer, if it is one. */
+  get selectedTable(): { connectionId: string; table: TableRef } | null {
+    const ref = parseNodeId(this.explorerSelected ?? "");
+    if (ref?.kind !== "table") return null;
+    return {
+      connectionId: ref.connectionId,
+      table: { schema: String(ref.path[0]), name: String(ref.path[1]) },
+    };
+  }
+
+  #closeResults(tab: QueryTab): void {
+    for (const id of tab.resultIds) {
+      this.#resultSets.get(id)?.close();
+      this.#resultSets.delete(id);
+      this.results.delete(id);
+    }
+    tab.resultIds = [];
+    tab.activeResultId = null;
+  }
+
+  #setResult(id: string, change: Partial<ResultView>): void {
+    const view = this.results.get(id);
+    if (view) this.results.set(id, { ...view, ...change });
+  }
+
+  /**
+   * The statements a run covers: with `all`, the whole editor; otherwise the selection when
+   * there is one, else the statement under the cursor.
+   */
+  statementsToRun(tab: QueryTab, scope: "all" | "current"): Statement[] {
+    const dialect =
+      driverInfo(this.connection(tab.connectionId)?.driver ?? "")?.dialect ??
+      "postgres";
+    if (scope === "current" && tab.selection) {
+      const { start, end } = tab.selection;
+      return splitStatements(tab.sql.slice(start, end), dialect).map((s) => ({
+        ...s,
+        start: s.start + start,
+        end: s.end + start,
+        until: s.until + start,
+      }));
+    }
+    const statements = splitStatements(tab.sql, dialect);
+    if (scope === "all") return statements;
+    const current = statementAt(statements, tab.cursor);
+    return current ? [current] : [];
+  }
+
+  /**
+   * Runs statements one after another, with a result for each. A failed or cancelled statement
+   * stops the run. Each statement goes into the connection's history.
+   */
+  async runQuery(
+    tabId = this.activeTabId,
+    scope: "all" | "current" = "current",
+  ): Promise<void> {
+    const tab = this.tabs.find((t) => t.id === tabId);
+    if (!tab || tab.running || tab.kind !== "query") return;
+    const statements = this.statementsToRun(tab, scope);
+    if (statements.length === 0) return;
     const session = await this.connect(tab.connectionId);
     if (!session) return;
     if (!isRelational(session))
       return this.ui.error("This connection doesn't run SQL");
 
-    this.#closeResult(tab.id);
+    this.#closeResults(tab);
+    this.#cancelled.delete(tab.id);
     tab.running = true;
     tab.error = null;
+    let changedSchema = false;
+    try {
+      for (const [i, statement] of statements.entries()) {
+        if (this.#cancelled.has(tab.id)) break;
+        const id = `result-${++this.#resultCounter}`;
+        const tableSql = tab.table
+          ? this.#tableSelect(session, tab.table)
+          : null;
+        this.results.set(id, {
+          id,
+          index: i + 1,
+          sql: statement.text,
+          status: "running",
+          columns: [],
+          rows: [],
+          done: false,
+          affectedRows: null,
+          durationMs: 0,
+          loading: false,
+          error: null,
+          table:
+            tab.table && statement.text === tableSql ? tab.table : undefined,
+          sort: null,
+          filter: "",
+        });
+        tab.resultIds.push(id);
+        tab.activeResultId = id;
+        const ok = await this.#runStatement(tab, session, id, statement.text);
+        const view = this.results.get(id)!;
+        if (view.status === "done" && view.columns.length === 0)
+          changedSchema = true;
+        if (!ok) break;
+      }
+    } finally {
+      tab.running = false;
+      this.#cancelled.delete(tab.id);
+    }
+    // show the last result with rows, else the last one
+    const shown =
+      tab.resultIds.findLast(
+        (id) => (this.results.get(id)?.columns.length ?? 0) > 0,
+      ) ?? tab.resultIds.at(-1);
+    if (shown && this.results.get(tab.activeResultId ?? "")?.status !== "error")
+      tab.activeResultId = shown;
+    if (changedSchema) await this.refreshExplorer(tab.connectionId);
+  }
+
+  /** Runs one statement into the result `id`. False when the run should stop. */
+  async #runStatement(
+    tab: QueryTab,
+    session: RelationalSession,
+    id: string,
+    sql: string,
+  ): Promise<boolean> {
+    const startedAt = Date.now();
     const started = performance.now();
     try {
       const resultSet = await session.execute(sql);
       const rows = await resultSet.fetch(PAGE_SIZE);
-      this.#resultSets.set(tab.id, resultSet);
       const durationMs = performance.now() - started;
-      this.results.set(tab.id, {
+      if (this.results.has(id)) this.#resultSets.set(id, resultSet);
+      else resultSet.close();
+      // an interrupted statement can still return (MySQL's SLEEP returns 1)
+      const cancelled = this.#cancelled.has(tab.id);
+      this.#setResult(id, {
+        status: cancelled ? "cancelled" : "done",
         columns: resultSet.columns,
         rows,
         done: resultSet.done,
         affectedRows: resultSet.affectedRows,
         durationMs,
-        loading: false,
       });
       log.info({
         event: "query.run",
@@ -715,41 +1200,228 @@ export class AppState {
         durationMs: Math.round(durationMs),
         rowCount: rows.length,
       });
-      // schema may have changed
-      if (resultSet.columns.length === 0)
-        await this.refreshExplorer(tab.connectionId);
+      this.#remember(tab.connectionId, sql, startedAt, durationMs, {
+        rowCount:
+          resultSet.columns.length > 0
+            ? resultSet.done
+              ? rows.length
+              : null
+            : resultSet.affectedRows,
+      });
+      return !cancelled;
     } catch (error) {
+      const durationMs = performance.now() - started;
       const e = error as { message: string; code?: string };
-      tab.error = { message: e.message, code: e.code };
+      const cancelled = this.#cancelled.has(tab.id);
+      const queryError = { message: e.message, code: e.code };
+      this.#setResult(id, {
+        status: cancelled ? "cancelled" : "error",
+        error: cancelled ? null : queryError,
+        done: true,
+        durationMs,
+      });
+      if (!cancelled) tab.error = queryError;
       log.info({
-        event: "query.failed",
+        event: cancelled ? "query.cancelled" : "query.failed",
         connectionId: tab.connectionId,
         err: error,
       });
-    } finally {
-      tab.running = false;
+      this.#remember(tab.connectionId, sql, startedAt, durationMs, {
+        errorCode: e.code ?? "ERROR",
+      });
+      return false;
     }
   }
 
-  /** Fetches the next page of the tab's result. */
+  /** Adds a statement to the connection's history, unless it is turned off. */
+  #remember(
+    connectionId: string,
+    text: string,
+    startedAt: number,
+    durationMs: number,
+    outcome: { rowCount?: number | null; errorCode?: string },
+  ): void {
+    const connection = this.connection(connectionId);
+    const cap = this.core.settings.history.maxEntries;
+    if (!connection || connection.history === false || cap === 0) return;
+    const database = connection.options.database ?? connection.options.path;
+    try {
+      this.core.history.add(
+        {
+          connectionId,
+          database: database === undefined ? null : String(database),
+          text,
+          startedAt,
+          durationMs,
+          rowCount: outcome.rowCount ?? null,
+          errorCode: outcome.errorCode ?? null,
+        },
+        cap,
+      );
+    } catch (error) {
+      log.warn({ event: "history.add.failed", connectionId, err: error });
+    }
+  }
+
+  /** Stops the active tab's run: the running statement is cancelled and the rest don't run. */
+  async cancelQuery(tabId = this.activeTabId): Promise<void> {
+    const tab = this.tabs.find((t) => t.id === tabId);
+    if (!tab?.running) return;
+    this.#cancelled.add(tab.id);
+    const session = this.sessions.get(tab.connectionId);
+    try {
+      await session?.cancel();
+      log.info({ event: "query.cancel", connectionId: tab.connectionId });
+    } catch (error) {
+      log.warn({
+        event: "query.cancel.failed",
+        connectionId: tab.connectionId,
+        err: error,
+      });
+      this.ui.error((error as Error).message, "Can't cancel the query");
+    }
+  }
+
+  canCancel(tabId = this.activeTabId): boolean {
+    const tab = this.tabs.find((t) => t.id === tabId);
+    if (!tab?.running) return false;
+    const driver = this.connection(tab.connectionId)?.driver ?? "";
+    return driverInfo(driver)?.capabilities.cancel ?? false;
+  }
+
+  /** Fetches the next page of the active result. */
   async loadMore(tabId = this.activeTabId): Promise<void> {
-    if (!tabId) return;
-    const view = this.results.get(tabId);
-    const resultSet = this.#resultSets.get(tabId);
+    const tab = this.tabs.find((t) => t.id === tabId);
+    const id = tab?.activeResultId;
+    if (!id) return;
+    const view = this.results.get(id);
+    const resultSet = this.#resultSets.get(id);
     if (!view || !resultSet || view.done || view.loading) return;
-    this.results.set(tabId, { ...view, loading: true });
+    this.#setResult(id, { loading: true });
     try {
       const rows = await resultSet.fetch(PAGE_SIZE);
-      this.results.set(tabId, {
-        ...view,
-        rows: [...view.rows, ...rows],
+      const current = this.results.get(id);
+      if (!current) return;
+      this.results.set(id, {
+        ...current,
+        rows: [...current.rows, ...rows],
         done: resultSet.done,
         loading: false,
       });
     } catch (error) {
-      this.results.set(tabId, { ...view, done: true, loading: false });
+      this.#setResult(id, { done: true, loading: false });
       this.ui.error((error as Error).message, "Can't read more rows");
     }
+  }
+
+  /**
+   * Sorts a result by a column: ascending, then descending, then unsorted. A table opened
+   * from the explorer is sorted by the server, so the order covers every row; any other result
+   * is sorted on the rows read so far.
+   */
+  async sortResult(resultId: string, column: number): Promise<void> {
+    const view = this.results.get(resultId);
+    const tab = this.tabs.find((t) => t.resultIds.includes(resultId));
+    if (!view || !tab || tab.running) return;
+    const sort =
+      view.sort?.column !== column
+        ? { column, descending: false }
+        : view.sort.descending
+          ? null
+          : { column, descending: true };
+    const session = this.#relational(tab.connectionId);
+    if (view.table && session) {
+      const name = view.columns[column]?.name;
+      const sql = this.#tableSelect(
+        session,
+        view.table,
+        sort && name ? { column: name, descending: sort.descending } : null,
+      );
+      tab.sql = `${sql};`;
+      tab.cursor = 0;
+      tab.selection = null;
+      await this.runQuery(tab.id, "all");
+      const fresh = this.activeResult(tab.id);
+      if (fresh?.status === "done") {
+        this.#setResult(fresh.id, { sort, table: view.table });
+      }
+      return;
+    }
+    this.#setResult(resultId, { sort });
+  }
+
+  setResultFilter(resultId: string, filter: string): void {
+    this.#setResult(resultId, { filter });
+  }
+
+  showCell(column: ResultColumn, value: Cell): void {
+    this.overlay = { kind: "cell", column, value };
+  }
+
+  showRow(columns: ResultColumn[], row: Cell[]): void {
+    this.overlay = { kind: "row", columns, row };
+  }
+
+  // --- history
+
+  /** History entries for the history overlay: the selected connection's, newest first. */
+  searchHistory(text: string, everywhere = false): HistoryEntry[] {
+    const connectionId = everywhere
+      ? null
+      : (this.activeTab?.connectionId ?? this.selectedConnectionId);
+    try {
+      return this.core.history.search(connectionId, text);
+    } catch (error) {
+      log.warn({ event: "history.search.failed", err: error });
+      return [];
+    }
+  }
+
+  /** Puts a statement from the history into the editor, after what is there. */
+  useHistoryEntry(entry: HistoryEntry): void {
+    let tab = this.activeTab;
+    if (
+      !tab ||
+      tab.kind !== "query" ||
+      tab.connectionId !== entry.connectionId ||
+      tab.running
+    ) {
+      if (!this.connection(entry.connectionId))
+        return this.ui.error("That connection no longer exists");
+      tab = this.newQueryTab(entry.connectionId) ?? undefined;
+      if (!tab) return;
+    }
+    const before = tab.sql.trimEnd();
+    const separator = before ? (before.endsWith(";") ? "\n\n" : ";\n\n") : "";
+    tab.sql = `${before}${separator}${entry.text}`;
+    tab.cursor = tab.sql.length;
+    tab.selection = null;
+    this.overlay = null;
+    this.focusOn("editor");
+  }
+
+  async clearHistory(connectionId = this.selectedConnectionId): Promise<void> {
+    const connection = connectionId ? this.connection(connectionId) : undefined;
+    if (!connection) return;
+    const ok = await this.ui.confirm(
+      `Delete the query history of "${connection.name}"?`,
+      { title: "Clear history", danger: true, confirmLabel: "Delete" },
+    );
+    if (!ok) return;
+    const count = this.core.history.clear(connection.id);
+    log.info({ event: "history.cleared", connectionId: connection.id, count });
+    this.ui.success(`Deleted ${count === 1 ? "1 entry" : `${count} entries`}`);
+  }
+
+  async clearAllHistory(): Promise<void> {
+    const ok = await this.ui.confirm(
+      "Delete the query history of every connection?",
+      { title: "Clear all history", danger: true, confirmLabel: "Delete all" },
+    );
+    if (!ok) return;
+    const count = this.core.history.clear();
+    log.info({ event: "history.cleared", count });
+    this.ui.success(`Deleted ${count === 1 ? "1 entry" : `${count} entries`}`);
   }
 
   /**

@@ -9,17 +9,21 @@ import {
   type RawResult,
 } from "./bunsql.ts";
 import { DriverError } from "./errors.ts";
-import { sqlFields } from "./fields.ts";
+import { socketFields, sqlFields } from "./fields.ts";
 import type {
   Cell,
   ColumnInfo,
   ConnectRequest,
   Driver,
+  IndexInfo,
+  KeyInfo,
   RelationalSession,
   ResultColumn,
   ResultSet,
+  RoutineInfo,
   TableInfo,
   TableRef,
+  TriggerInfo,
 } from "./types.ts";
 
 export const postgresDriver: Driver = {
@@ -27,6 +31,7 @@ export const postgresDriver: Driver = {
     id: "postgres",
     name: "PostgreSQL",
     model: "relational",
+    dialect: "postgres",
     capabilities: {
       schemas: true,
       views: true,
@@ -41,6 +46,23 @@ export const postgresDriver: Driver = {
       unixSocket: false,
     },
     fields: sqlFields(5432),
+  },
+  connect: (request) => PostgresSession.open(request),
+};
+
+/** PostgreSQL over a local unix socket, with no password. */
+export const postgresSocketDriver: Driver = {
+  info: {
+    ...postgresDriver.info,
+    id: "postgres-socket",
+    name: "PostgreSQL (Socket)",
+    detectedOnly: true,
+    capabilities: {
+      ...postgresDriver.info.capabilities,
+      tls: false,
+      unixSocket: true,
+    },
+    fields: socketFields("/run/postgresql/.s.PGSQL.5432"),
   },
   connect: (request) => PostgresSession.open(request),
 };
@@ -218,6 +240,252 @@ export class PostgresSession implements RelationalSession {
     }
   }
 
+  async listKeys({ schema = "public", name }: TableRef): Promise<KeyInfo[]> {
+    try {
+      const rows = await this.conn<
+        {
+          name: string;
+          kind: "p" | "u" | "f";
+          columns: string;
+          ref_schema: string | null;
+          ref_table: string | null;
+          ref_columns: string | null;
+        }[]
+      >`
+        SELECT k.conname AS name, k.contype AS kind,
+          array_to_json(ARRAY(
+            SELECT a.attname FROM unnest(k.conkey) WITH ORDINALITY AS u(n, i)
+            JOIN pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = u.n ORDER BY u.i
+          ))::text AS columns,
+          rn.nspname AS ref_schema, rc.relname AS ref_table,
+          array_to_json(ARRAY(
+            SELECT a.attname FROM unnest(k.confkey) WITH ORDINALITY AS u(n, i)
+            JOIN pg_attribute a ON a.attrelid = k.confrelid AND a.attnum = u.n ORDER BY u.i
+          ))::text AS ref_columns
+        FROM pg_constraint k
+        JOIN pg_class c ON c.oid = k.conrelid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        LEFT JOIN pg_class rc ON rc.oid = k.confrelid
+        LEFT JOIN pg_namespace rn ON rn.oid = rc.relnamespace
+        WHERE n.nspname = ${schema} AND c.relname = ${name} AND k.contype IN ('p', 'u', 'f')
+        ORDER BY position(k.contype IN 'puf'), k.conname`;
+      return rows.map((r) => ({
+        name: r.name,
+        kind: ({ p: "primary", u: "unique", f: "foreign" } as const)[r.kind],
+        columns: JSON.parse(r.columns),
+        ...(r.kind === "f"
+          ? {
+              references: {
+                schema: r.ref_schema!,
+                table: r.ref_table!,
+                columns: JSON.parse(r.ref_columns ?? "[]"),
+              },
+            }
+          : {}),
+      }));
+    } catch (error) {
+      throw wrap(error);
+    }
+  }
+
+  async listIndexes({
+    schema = "public",
+    name,
+  }: TableRef): Promise<IndexInfo[]> {
+    try {
+      const rows = await this.conn<
+        {
+          name: string;
+          columns: string;
+          unique: boolean;
+          primary: boolean;
+          predicate: string | null;
+        }[]
+      >`
+        SELECT ic.relname AS name,
+          array_to_json(ARRAY(
+            SELECT pg_get_indexdef(x.indexrelid, k, true)
+            FROM generate_series(1, x.indnkeyatts) AS k ORDER BY k
+          ))::text AS columns,
+          x.indisunique AS unique, x.indisprimary AS primary,
+          pg_get_expr(x.indpred, x.indrelid, true) AS predicate
+        FROM pg_index x
+        JOIN pg_class ic ON ic.oid = x.indexrelid
+        JOIN pg_class c ON c.oid = x.indrelid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = ${schema} AND c.relname = ${name}
+        ORDER BY NOT x.indisprimary, ic.relname`;
+      return rows.map((r) => ({
+        name: r.name,
+        columns: JSON.parse(r.columns),
+        unique: r.unique,
+        primary: r.primary,
+        predicate: r.predicate,
+      }));
+    } catch (error) {
+      throw wrap(error);
+    }
+  }
+
+  /**
+   * PostgreSQL has no `SHOW CREATE TABLE`, so the DDL is put together from the catalogs:
+   * columns, constraints (`pg_get_constraintdef`), other indexes, triggers; views from
+   * `pg_get_viewdef`.
+   */
+  async tableDdl({ schema = "public", name }: TableRef): Promise<string> {
+    try {
+      const [rel] = await this.conn<
+        {
+          oid: number;
+          kind: string;
+          qname: string;
+          viewdef: string | null;
+          partkey: string | null;
+        }[]
+      >`
+        SELECT c.oid::int AS oid, c.relkind AS kind,
+          quote_ident(n.nspname) || '.' || quote_ident(c.relname) AS qname,
+          CASE WHEN c.relkind IN ('v', 'm') THEN pg_get_viewdef(c.oid, true) END AS viewdef,
+          CASE WHEN c.relkind = 'p' THEN pg_get_partkeydef(c.oid) END AS partkey
+        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = ${schema} AND c.relname = ${name}`;
+      if (!rel)
+        throw new DriverError(
+          `relation "${schema}.${name}" does not exist`,
+          "42P01",
+        );
+      const parts: string[] = [];
+      if (rel.viewdef !== null) {
+        const materialized = rel.kind === "m" ? "MATERIALIZED " : "";
+        parts.push(
+          `CREATE ${materialized}VIEW ${rel.qname} AS\n${rel.viewdef.trim().replace(/;$/, "")};`,
+        );
+      } else {
+        const columns = await this.conn<
+          {
+            name: string;
+            type: string;
+            notnull: boolean;
+            dflt: string | null;
+            identity: string;
+            generated: string;
+            serial: boolean;
+          }[]
+        >`
+          SELECT quote_ident(a.attname) AS name, format_type(a.atttypid, a.atttypmod) AS type,
+            a.attnotnull AS notnull, pg_get_expr(d.adbin, d.adrelid) AS dflt,
+            a.attidentity AS identity, a.attgenerated AS generated,
+            pg_get_serial_sequence(${rel.qname}, a.attname) IS NOT NULL
+              AND a.attidentity = '' AS serial
+          FROM pg_attribute a
+          LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+          WHERE a.attrelid = ${rel.oid} AND a.attnum > 0 AND NOT a.attisdropped
+          ORDER BY a.attnum`;
+        const constraints = await this.conn<{ name: string; def: string }[]>`
+          SELECT quote_ident(conname) AS name, pg_get_constraintdef(oid, true) AS def
+          FROM pg_constraint
+          WHERE conrelid = ${rel.oid} AND contype IN ('p', 'u', 'f', 'c', 'x')
+          ORDER BY position(contype IN 'pufcx'), conname`;
+        const lines = columns.map((c) => {
+          // a sequence the column owns goes away with the table: write it as serial
+          const serial =
+            c.serial && c.dflt?.startsWith("nextval(")
+              ? SERIAL_TYPES[c.type]
+              : undefined;
+          let line = `  ${c.name} ${serial ?? c.type}`;
+          if (serial) {
+            // the sequence comes with the type
+          } else if (c.generated === "s" || c.generated === "v")
+            line += ` GENERATED ALWAYS AS (${c.dflt}) ${c.generated === "s" ? "STORED" : "VIRTUAL"}`;
+          else if (c.identity === "a") line += " GENERATED ALWAYS AS IDENTITY";
+          else if (c.identity === "d")
+            line += " GENERATED BY DEFAULT AS IDENTITY";
+          else if (c.dflt !== null) line += ` DEFAULT ${c.dflt}`;
+          if (c.notnull && c.identity === "") line += " NOT NULL";
+          return line;
+        });
+        for (const k of constraints)
+          lines.push(`  CONSTRAINT ${k.name} ${k.def}`);
+        const partition = rel.partkey ? ` PARTITION BY ${rel.partkey}` : "";
+        parts.push(
+          `CREATE TABLE ${rel.qname} (\n${lines.join(",\n")}\n)${partition};`,
+        );
+      }
+      const indexes = await this.conn<{ def: string }[]>`
+        SELECT pg_get_indexdef(i.indexrelid) AS def
+        FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid
+        WHERE i.indrelid = ${rel.oid} AND NOT EXISTS (
+          SELECT 1 FROM pg_constraint k WHERE k.conindid = i.indexrelid AND k.conrelid = i.indrelid)
+        ORDER BY ic.relname`;
+      const triggers = await this.conn<{ def: string }[]>`
+        SELECT pg_get_triggerdef(oid, true) AS def FROM pg_trigger
+        WHERE tgrelid = ${rel.oid} AND NOT tgisinternal ORDER BY tgname`;
+      for (const { def } of [...indexes, ...triggers]) parts.push(`${def};`);
+      return parts.join("\n\n");
+    } catch (error) {
+      throw wrap(error);
+    }
+  }
+
+  /** Functions and procedures, without aggregates, window functions and those of extensions. */
+  async listRoutines(schema = "public"): Promise<RoutineInfo[]> {
+    try {
+      const rows = await this.conn<
+        {
+          name: string;
+          kind: "f" | "p";
+          args: string;
+          returns: string | null;
+        }[]
+      >`
+        SELECT p.proname AS name, p.prokind AS kind,
+          pg_get_function_identity_arguments(p.oid) AS args,
+          CASE WHEN p.prokind = 'f' THEN pg_get_function_result(p.oid) END AS returns
+        FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+        WHERE n.nspname = ${schema} AND p.prokind IN ('f', 'p')
+          AND NOT EXISTS (
+            SELECT 1 FROM pg_depend d
+            WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e'
+          )
+        ORDER BY 1, 3`;
+      return rows.map((r) => ({
+        schema,
+        name: r.name,
+        kind: r.kind === "p" ? "procedure" : "function",
+        arguments: r.args,
+        returns: r.returns,
+      }));
+    } catch (error) {
+      throw wrap(error);
+    }
+  }
+
+  async listTriggers(schema = "public"): Promise<TriggerInfo[]> {
+    try {
+      const rows = await this.conn<
+        { name: string; table: string; type: number }[]
+      >`
+        SELECT t.tgname AS name, c.relname AS table, t.tgtype::int AS type
+        FROM pg_trigger t
+        JOIN pg_class c ON c.oid = t.tgrelid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = ${schema} AND NOT t.tgisinternal
+        ORDER BY 1, 2`;
+      return rows.map((r) => ({
+        schema,
+        name: r.name,
+        table: r.table,
+        ...triggerType(r.type),
+      }));
+    } catch (error) {
+      throw wrap(error);
+    }
+  }
+
+  quoteIdent(name: string): string {
+    return quoteIdent(name);
+  }
+
   qualifiedName({ schema, name }: TableRef): string {
     return schema
       ? `${quoteIdent(schema)}.${quoteIdent(name)}`
@@ -286,6 +554,27 @@ export class PostgresSession implements RelationalSession {
   closeCursor(name: string): void {
     this.run(`CLOSE ${name}`).catch(() => {});
   }
+}
+
+const SERIAL_TYPES: Record<string, string> = {
+  smallint: "smallserial",
+  integer: "serial",
+  bigint: "bigserial",
+};
+
+/** Timing and events from `pg_trigger.tgtype` (see `TRIGGER_TYPE_*` in PostgreSQL's source). */
+export function triggerType(
+  type: number,
+): Pick<TriggerInfo, "timing" | "events"> {
+  const events: TriggerInfo["events"] = [];
+  if (type & 4) events.push("INSERT");
+  if (type & 16) events.push("UPDATE");
+  if (type & 8) events.push("DELETE");
+  if (type & 32) events.push("TRUNCATE");
+  return {
+    timing: type & 64 ? "INSTEAD OF" : type & 2 ? "BEFORE" : "AFTER",
+    events,
+  };
 }
 
 /** A value in PostgreSQL's text format, by type OID. */

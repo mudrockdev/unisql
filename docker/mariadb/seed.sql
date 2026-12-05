@@ -98,5 +98,10 @@ DELIMITER ;
 
 CREATE SEQUENCE sales.invoice_no START WITH 1000;
 
+-- for the socket tests: no password, and 'localhost' is only reachable through the unix socket
+CREATE USER 'peer'@'localhost';
+GRANT ALL PRIVILEGES ON unisql.* TO 'peer'@'localhost';
+GRANT ALL PRIVILEGES ON sales.* TO 'peer'@'localhost';
+
 -- marks the end of the seed
 CREATE TABLE seed_done (id INT);

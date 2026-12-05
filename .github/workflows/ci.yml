@@ -71,18 +71,9 @@ jobs:
         with:
           bun-version: ${{ env.BUN_VERSION }}
       - run: bun install --frozen-lockfile
-      - run: docker compose -f docker-compose-${{ matrix.engine }}.yaml up -d --wait
-      - name: Integration suite
-        run: |
-          # the URLs from the comments at the top of each compose file
-          case "${{ matrix.engine }}" in
-            postgres) export UNISQL_TEST_POSTGRES=postgres://unisql:unisql@localhost:15432/unisql ;;
-            mysql) export UNISQL_TEST_MYSQL=mysql://unisql:unisql@localhost:13306/unisql ;;
-            mariadb) export UNISQL_TEST_MARIADB=mariadb://unisql:unisql@localhost:13307/unisql ;;
-          esac
-          bun test tests/integration
-      - if: failure()
-        run: docker compose -f docker-compose-${{ matrix.engine }}.yaml logs
+      # brings the compose file up, runs tests/integration with the engine's URL and socket, prints
+      # the server's log if it fails, and takes the compose file down
+      - run: bun run test:${{ matrix.engine }}
 
   build:
     runs-on: ubuntu-latest

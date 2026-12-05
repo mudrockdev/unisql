@@ -54,11 +54,32 @@
   });
   const secretFields = $derived(info?.fields.filter((f) => f.secret) ?? []);
 
-  const driverItems: SelectItem<string>[] = catalog.map((d) => ({
-    label: d.name,
-    value: d.id,
-    hint: getDriver(d.id) ? "" : "soon",
-  }));
+  // the "(Socket)" engines are offered for the sockets found on this machine, one item each
+  const driverItems = $derived<SelectItem<string>[]>([
+    ...catalog
+      .filter((d) => !d.detectedOnly)
+      .map((d) => ({
+        label: d.name,
+        value: d.id,
+        hint: getDriver(d.id) ? "" : "soon",
+      })),
+    ...appState.sockets.map((socket) => ({
+      label: socket.label,
+      value: `socket:${socket.path}`,
+      // the port or version only tells sockets of the same engine apart
+      hint:
+        appState.sockets.filter((s) => s.driver === socket.driver).length > 1
+          ? socket.detail
+          : "",
+    })),
+  ]);
+  const engineValue = $derived(
+    info?.detectedOnly && draft.options.socket
+      ? `socket:${draft.options.socket}`
+      : draft.driver,
+  );
+  /** The name the form filled in for a socket, replaced when another engine is picked. */
+  let autoName = "";
 
   const credentialItems = $derived<SelectItem<CredentialMode>[]>([
     {
@@ -71,12 +92,20 @@
     { label: "Don't save, ask each time", value: "ask" },
   ]);
 
-  function changeDriver(id: string) {
-    if (id === draft.driver || editing) return;
-    const fresh = appState.newDraft(id);
-    draft.driver = id;
+  function changeDriver(value: string) {
+    if (value === engineValue || editing) return;
+    const socket = appState.sockets.find((s) => `socket:${s.path}` === value);
+    if (value.startsWith("socket:") && !socket) return;
+    const fresh = socket
+      ? appState.socketDraft(socket)
+      : appState.newDraft(value);
+    draft.driver = fresh.driver;
     draft.options = fresh.options;
     draft.secrets = {};
+    draft.credentials = fresh.credentials;
+    const named = draft.name.trim() !== "" && draft.name !== autoName;
+    if (!named) draft.name = socket ? fresh.name : "";
+    autoName = socket ? fresh.name : "";
   }
 
   function text(field: FieldSpec): string {
@@ -251,17 +280,17 @@
     </box>
 
     <box row gap={2}>
-      <box width={20} gap={1} bind:this={engineBox}>
+      <box width={22} gap={1} bind:this={engineBox}>
         <txt bold>Engine</txt>
         {#if editing}
           <txt>{info?.name ?? draft.driver}</txt>
         {:else}
           <Select
             items={driverItems}
-            value={draft.driver}
+            value={engineValue}
             onchange={changeDriver}
             onselect={advance}
-            height={7}
+            height={Math.min(10, driverItems.length)}
           />
         {/if}
       </box>
@@ -279,7 +308,7 @@
               </box>
             {:else}
               <box row gap={1}>
-                <txt width={18}>{field.label}</txt>
+                <txt width={16}>{field.label}</txt>
                 <TextInput
                   value={text(field)}
                   placeholder={field.placeholder ??
@@ -294,7 +323,7 @@
 
           {#each secretFields as field (field.key)}
             <box row gap={1}>
-              <txt width={18}>{field.label}</txt>
+              <txt width={16}>{field.label}</txt>
               <TextInput
                 value={draft.secrets[field.key] ?? ""}
                 onchange={(value) => (draft.secrets[field.key] = value)}
@@ -308,6 +337,12 @@
             </box>
           {/each}
         </box>
+
+        <FieldCheckbox
+          label="Keep query history"
+          checked={draft.history}
+          onchange={(checked) => (draft.history = checked)}
+        />
 
         {#if secretFields.length > 0}
           <box bind:this={credentialsBox}>

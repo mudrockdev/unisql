@@ -109,3 +109,32 @@ test("plain reads go through a cursor; writes and several statements don't", () 
   ])
     expect([sql, cursorBody(sql)]).toEqual([sql, null]);
 });
+
+test("a socket connection sends no password and uses the login name", async () => {
+  const { clientOptions, loginName } =
+    await import("../../src/drivers/bunsql.ts");
+  const options = clientOptions(
+    "postgres",
+    {
+      options: {
+        socket: "/run/postgresql/.s.PGSQL.5432",
+        database: "app",
+        host: "ignored",
+      },
+      credentials: { password: "never-sent" },
+      readOnly: false,
+    },
+    5432,
+  );
+  expect(options).toMatchObject({
+    adapter: "postgres",
+    path: "/run/postgresql/.s.PGSQL.5432",
+    username: loginName(),
+    password: "",
+    database: "app",
+    tls: false,
+  });
+  expect(options.hostname).toBeUndefined();
+  expect(loginName({ USER: "alice" })).toBe("alice");
+  expect(loginName({ LOGNAME: "bob" })).toBe("bob");
+});

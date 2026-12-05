@@ -125,3 +125,93 @@ test("a missing file is an error unless create is set", async () => {
   await created.disconnect();
   expect(await Bun.file(missing).exists()).toBe(true);
 });
+
+test("lists keys, indexes and triggers", async () => {
+  const s = (await sqliteDriver.connect({
+    options: { path: ":memory:" },
+    credentials: {},
+    readOnly: false,
+  })) as RelationalSession;
+  try {
+    for (const sql of [
+      "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT UNIQUE, name TEXT)",
+      `CREATE TABLE "order lines" (
+         order_id INTEGER, line INTEGER, user_id INTEGER REFERENCES users, sku TEXT,
+         PRIMARY KEY (order_id, line),
+         FOREIGN KEY (sku, user_id) REFERENCES users (name, id))`,
+      `CREATE INDEX lines_user ON "order lines" (user_id) WHERE user_id > 10`,
+      `CREATE UNIQUE INDEX lines_sku ON "order lines" (lower(sku))`,
+      `CREATE TRIGGER IF NOT EXISTS "touch ""it""" AFTER UPDATE OF sku ON "order lines" BEGIN SELECT 1; END`,
+      "CREATE TRIGGER users_ins INSERT ON users BEGIN SELECT 1; END",
+    ])
+      (await s.execute(sql)).close();
+
+    expect(await s.listKeys({ name: "users" })).toEqual([
+      { name: null, kind: "primary", columns: ["id"] },
+      { name: null, kind: "unique", columns: ["email"] },
+    ]);
+    const lineKeys = await s.listKeys({ name: "order lines" });
+    expect(lineKeys[0]).toEqual({
+      name: null,
+      kind: "primary",
+      columns: ["order_id", "line"],
+    });
+    expect(lineKeys.filter((k) => k.kind === "foreign")).toEqual(
+      expect.arrayContaining([
+        {
+          name: null,
+          kind: "foreign",
+          columns: ["user_id"],
+          references: { schema: "main", table: "users", columns: [] },
+        },
+        {
+          name: null,
+          kind: "foreign",
+          columns: ["sku", "user_id"],
+          references: {
+            schema: "main",
+            table: "users",
+            columns: ["name", "id"],
+          },
+        },
+      ]),
+    );
+
+    const indexes = await s.listIndexes({ name: "order lines" });
+    expect(indexes.find((i) => i.name === "lines_user")).toEqual({
+      name: "lines_user",
+      columns: ["user_id"],
+      unique: false,
+      primary: false,
+      predicate: "user_id > 10",
+    });
+    expect(indexes.find((i) => i.name === "lines_sku")).toMatchObject({
+      columns: ["(expression)"],
+      unique: true,
+    });
+    expect(indexes.find((i) => i.primary)?.columns).toEqual([
+      "order_id",
+      "line",
+    ]);
+
+    expect(await s.listTriggers()).toEqual([
+      {
+        schema: "main",
+        name: 'touch "it"',
+        table: "order lines",
+        timing: "AFTER",
+        events: ["UPDATE"],
+      },
+      {
+        schema: "main",
+        name: "users_ins",
+        table: "users",
+        timing: "BEFORE",
+        events: ["INSERT"],
+      },
+    ]);
+    expect(await s.listRoutines()).toEqual([]);
+  } finally {
+    await s.disconnect();
+  }
+});

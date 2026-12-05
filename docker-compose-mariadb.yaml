@@ -1,6 +1,9 @@
 # MariaDB for local testing and the integration suite.
 #   docker compose -f docker-compose-mariadb.yaml up -d --wait
 #   UNISQL_TEST_MARIADB=mariadb://unisql:unisql@localhost:13307/unisql bun test tests/integration
+# The unix socket is shared on the host (Linux only: Docker Desktop can't pass sockets through):
+#   UNISQL_TEST_MARIADB_SOCKET=/tmp/unisql-sockets/mariadb/mysqld.sock
+# The seed's `peer` user has no password and can only log in through the socket.
 # MARIADB_VERSION picks another tested version (10.6, 10.11, 11).
 services:
   mariadb:
@@ -14,6 +17,8 @@ services:
       - "13307:3306"
     volumes:
       - ./docker/mariadb:/docker-entrypoint-initdb.d:ro
+      # outside the repository: the entrypoint gives the directory to the container's user
+      - /tmp/unisql-sockets/mariadb:/run/mysqld
     tmpfs:
       - /var/lib/mysql
     healthcheck:

@@ -15,17 +15,21 @@ import {
   type RawResult,
 } from "./bunsql.ts";
 import { DriverError } from "./errors.ts";
-import { sqlFields } from "./fields.ts";
+import { socketFields, sqlFields } from "./fields.ts";
 import type {
   Cell,
   ColumnInfo,
   ConnectRequest,
   Driver,
+  IndexInfo,
+  KeyInfo,
   RelationalSession,
   ResultColumn,
   ResultSet,
+  RoutineInfo,
   TableInfo,
   TableRef,
+  TriggerInfo,
 } from "./types.ts";
 
 type Flavor = "mysql" | "mariadb";
@@ -36,6 +40,7 @@ function mysqlFamily(id: Flavor, name: string): Driver {
       id,
       name,
       model: "relational",
+      dialect: "mysql",
       capabilities: {
         schemas: true,
         views: true,
@@ -57,6 +62,24 @@ function mysqlFamily(id: Flavor, name: string): Driver {
 
 export const mysqlDriver = mysqlFamily("mysql", "MySQL");
 export const mariadbDriver = mysqlFamily("mariadb", "MariaDB");
+
+/** MySQL or MariaDB over a local unix socket, with no password. */
+function socketVariant(base: Driver, flavor: Flavor): Driver {
+  return {
+    info: {
+      ...base.info,
+      id: `${flavor}-socket`,
+      name: `${base.info.name} (Socket)`,
+      detectedOnly: true,
+      capabilities: { ...base.info.capabilities, tls: false, unixSocket: true },
+      fields: socketFields("/run/mysqld/mysqld.sock"),
+    },
+    connect: (request) => MysqlSession.open(flavor, request),
+  };
+}
+
+export const mysqlSocketDriver = socketVariant(mysqlDriver, "mysql");
+export const mariadbSocketDriver = socketVariant(mariadbDriver, "mariadb");
 
 /** The server's error number (`1146`, …) when it sent one, else Bun's code (`ERR_MYSQL_…`). */
 function wrap(error: unknown): DriverError {
@@ -255,6 +278,170 @@ export class MysqlSession implements RelationalSession {
           : str(r.dflt),
       primaryKey: str(r.ckey) === "PRI",
     }));
+  }
+
+  async listKeys({ schema, name }: TableRef): Promise<KeyInfo[]> {
+    const database = schema ?? (await this.#currentDatabase());
+    if (database === null) return [];
+    const rows = await this.#query(
+      () => this.conn<
+        {
+          name: unknown;
+          type: unknown;
+          col: unknown;
+          ref_schema: unknown;
+          ref_table: unknown;
+          ref_col: unknown;
+        }[]
+      >`
+        SELECT c.CONSTRAINT_NAME AS name, c.CONSTRAINT_TYPE AS type, k.COLUMN_NAME AS col,
+          k.REFERENCED_TABLE_SCHEMA AS ref_schema, k.REFERENCED_TABLE_NAME AS ref_table,
+          k.REFERENCED_COLUMN_NAME AS ref_col
+        FROM information_schema.TABLE_CONSTRAINTS c
+        JOIN information_schema.KEY_COLUMN_USAGE k
+          ON k.CONSTRAINT_SCHEMA = c.CONSTRAINT_SCHEMA AND k.CONSTRAINT_NAME = c.CONSTRAINT_NAME
+          AND k.TABLE_SCHEMA = c.TABLE_SCHEMA AND k.TABLE_NAME = c.TABLE_NAME
+        WHERE c.TABLE_SCHEMA = ${database} AND c.TABLE_NAME = ${name}
+          AND c.CONSTRAINT_TYPE IN ('PRIMARY KEY', 'UNIQUE', 'FOREIGN KEY')
+        ORDER BY FIELD(c.CONSTRAINT_TYPE, 'PRIMARY KEY', 'UNIQUE', 'FOREIGN KEY'),
+          c.CONSTRAINT_NAME, k.ORDINAL_POSITION`,
+    );
+    const keys = new Map<string, KeyInfo>();
+    for (const r of rows) {
+      const keyName = str(r.name);
+      const type = str(r.type);
+      let key = keys.get(`${type}\0${keyName}`);
+      if (!key) {
+        const kind =
+          type === "PRIMARY KEY"
+            ? "primary"
+            : type === "UNIQUE"
+              ? "unique"
+              : "foreign";
+        key = { name: keyName, kind, columns: [] };
+        if (kind === "foreign")
+          key.references = {
+            schema: str(r.ref_schema),
+            table: str(r.ref_table),
+            columns: [],
+          };
+        keys.set(`${type}\0${keyName}`, key);
+      }
+      key.columns.push(str(r.col));
+      if (key.references && r.ref_col != null)
+        key.references.columns.push(str(r.ref_col));
+    }
+    return [...keys.values()];
+  }
+
+  async listIndexes({ schema, name }: TableRef): Promise<IndexInfo[]> {
+    const database = schema ?? (await this.#currentDatabase());
+    if (database === null) return [];
+    // functional indexes have no column name; MariaDB doesn't have them (or the EXPRESSION column)
+    const rows = await this.#query(
+      () => this.conn<{ name: unknown; non_unique: unknown; col: unknown }[]>`
+        SELECT INDEX_NAME AS name, NON_UNIQUE AS non_unique, COLUMN_NAME AS col
+        FROM information_schema.STATISTICS
+        WHERE TABLE_SCHEMA = ${database} AND TABLE_NAME = ${name}
+        ORDER BY INDEX_NAME <> 'PRIMARY', INDEX_NAME, SEQ_IN_INDEX`,
+    );
+    const indexes = new Map<string, IndexInfo>();
+    for (const r of rows) {
+      const indexName = str(r.name);
+      let index = indexes.get(indexName);
+      if (!index) {
+        index = {
+          name: indexName,
+          columns: [],
+          unique: Number(r.non_unique) === 0,
+          primary: indexName === "PRIMARY",
+          predicate: null,
+        };
+        indexes.set(indexName, index);
+      }
+      index.columns.push(r.col == null ? "(expression)" : str(r.col));
+    }
+    return [...indexes.values()];
+  }
+
+  /** `SHOW CREATE TABLE` (or `VIEW`), then the table's triggers. */
+  async tableDdl({ schema, name }: TableRef): Promise<string> {
+    const table = this.qualifiedName({ schema, name });
+    const [row] = (await this.#query(() =>
+      this.conn.unsafe(`SHOW CREATE TABLE ${table}`).values(),
+    )) as unknown[][];
+    const parts = [`${str(row![1])};`];
+    const database = schema ?? (await this.#currentDatabase());
+    const triggers = await this.#query(
+      () => this.conn<
+        { name: unknown; timing: unknown; event: unknown; body: unknown }[]
+      >`
+        SELECT TRIGGER_NAME AS name, ACTION_TIMING AS timing, EVENT_MANIPULATION AS event,
+          ACTION_STATEMENT AS body
+        FROM information_schema.TRIGGERS
+        WHERE EVENT_OBJECT_SCHEMA = ${database} AND EVENT_OBJECT_TABLE = ${name}
+        ORDER BY ACTION_ORDER`,
+    );
+    for (const t of triggers)
+      parts.push(
+        `CREATE TRIGGER ${quoteIdent(str(t.name))} ${str(t.timing)} ${str(t.event)} ON ${quoteIdent(name)}\nFOR EACH ROW ${str(t.body)};`,
+      );
+    return parts.join("\n\n");
+  }
+
+  async listRoutines(schema?: string): Promise<RoutineInfo[]> {
+    const database = schema ?? (await this.#currentDatabase());
+    if (database === null) return [];
+    const rows = await this.#query(
+      () => this.conn<
+        { name: unknown; type: unknown; args: unknown; returns: unknown }[]
+      >`
+        SELECT r.ROUTINE_NAME AS name, r.ROUTINE_TYPE AS type,
+          (SELECT GROUP_CONCAT(
+              CONCAT_WS(' ', IF(r.ROUTINE_TYPE = 'PROCEDURE', p.PARAMETER_MODE, NULL),
+                p.PARAMETER_NAME, p.DTD_IDENTIFIER)
+              ORDER BY p.ORDINAL_POSITION SEPARATOR ', ')
+            FROM information_schema.PARAMETERS p
+            WHERE p.SPECIFIC_SCHEMA = r.ROUTINE_SCHEMA AND p.SPECIFIC_NAME = r.SPECIFIC_NAME
+              AND p.ORDINAL_POSITION > 0) AS args,
+          IF(r.ROUTINE_TYPE = 'FUNCTION', r.DTD_IDENTIFIER, NULL) AS returns
+        FROM information_schema.ROUTINES r
+        WHERE r.ROUTINE_SCHEMA = ${database}
+        ORDER BY r.ROUTINE_NAME`,
+    );
+    return rows.map((r) => ({
+      schema: database,
+      name: str(r.name),
+      kind: str(r.type) === "PROCEDURE" ? "procedure" : "function",
+      arguments: r.args == null ? "" : str(r.args),
+      returns: r.returns == null ? null : str(r.returns),
+    }));
+  }
+
+  async listTriggers(schema?: string): Promise<TriggerInfo[]> {
+    const database = schema ?? (await this.#currentDatabase());
+    if (database === null) return [];
+    const rows = await this.#query(
+      () => this.conn<
+        { name: unknown; table: unknown; timing: unknown; event: unknown }[]
+      >`
+        SELECT TRIGGER_NAME AS name, EVENT_OBJECT_TABLE AS \`table\`,
+          ACTION_TIMING AS timing, EVENT_MANIPULATION AS event
+        FROM information_schema.TRIGGERS
+        WHERE TRIGGER_SCHEMA = ${database}
+        ORDER BY TRIGGER_NAME`,
+    );
+    return rows.map((r) => ({
+      schema: database,
+      name: str(r.name),
+      table: str(r.table),
+      timing: str(r.timing) as TriggerInfo["timing"],
+      events: [str(r.event) as TriggerInfo["events"][number]],
+    }));
+  }
+
+  quoteIdent(name: string): string {
+    return quoteIdent(name);
   }
 
   qualifiedName({ schema, name }: TableRef): string {

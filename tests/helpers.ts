@@ -19,7 +19,13 @@ import type { UiPort } from "../src/app/state.svelte.ts";
 /** A booted core in a temporary data directory, with an in-memory keyring and no log file. */
 export async function testCore(keyring: Keyring | null = new MemoryKeyring()) {
   const tmp = tempDataDir();
-  const core = await boot({ root: tmp.root, logging: false, keyring });
+  const core = await boot({
+    root: tmp.root,
+    logging: false,
+    keyring,
+    // no sockets unless a test adds some
+    sockets: { postgresDirs: [], mysqlPaths: [] },
+  });
   return Object.assign(core, {
     cleanup() {
       core.close();

@@ -27,10 +27,12 @@ test("opening a SQLite file saves a connection, connects and lists its tables", 
   expect(state.connections).toHaveLength(1);
   const id = state.connections[0]!.id;
   expect(state.sessions.has(id)).toBe(true);
-  expect(state.explorer.get(id)!.map((t) => t.name)).toEqual([
-    "users",
-    "user_names",
-  ]);
+  expect(
+    state.explorer
+      .get(id)!
+      .objects.get("main")!
+      .tables.map((t) => t.name),
+  ).toEqual(["users", "user_names"]);
 
   // opening the same file again reuses the connection
   await state.disconnect(id);
@@ -42,17 +44,17 @@ test("browse a table and page through the rows", async () => {
   const path = sampleDatabase(join(core.dir.root, "app.db"));
   await state.openTarget(path);
   const id = state.connections[0]!.id;
-  await state.openTable(id, state.explorer.get(id)![0]!);
+  await state.openTable(id, { schema: "main", name: "users" });
   const tab = state.activeTab!;
   expect(tab.title).toBe("users");
   expect(tab.sql).toBe('SELECT * FROM "users";');
-  let view = state.results.get(tab.id)!;
+  let view = state.activeResult(tab.id)!;
   expect(view.columns.map((c) => c.name)).toEqual(["id", "name", "note"]);
   expect(view.rows).toHaveLength(PAGE_SIZE);
   expect(view.done).toBe(false);
   await state.loadMore();
   await state.loadMore();
-  view = state.results.get(tab.id)!;
+  view = state.activeResult(tab.id)!;
   expect(view.rows).toHaveLength(1200);
   expect(view.done).toBe(true);
 });
@@ -62,7 +64,7 @@ test("query errors stay on the tab", async () => {
   const tab = state.newQueryTab(undefined, "SELECT * FROM missing")!;
   await state.runQuery(tab.id);
   expect(state.activeTab!.error?.message).toContain("no such table");
-  expect(state.results.has(tab.id)).toBe(false);
+  expect(state.activeResult(tab.id)!.status).toBe("error");
 });
 
 test("passwords go to the chosen store, never to connections.json", async () => {

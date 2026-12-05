@@ -4,8 +4,13 @@
  * milestone (see `drivers` in index.ts).
  */
 import { kvFields, noCapabilities, password } from "./fields.ts";
-import { mariadbDriver, mysqlDriver } from "./mysql.ts";
-import { postgresDriver } from "./postgres.ts";
+import {
+  mariadbDriver,
+  mariadbSocketDriver,
+  mysqlDriver,
+  mysqlSocketDriver,
+} from "./mysql.ts";
+import { postgresDriver, postgresSocketDriver } from "./postgres.ts";
 import { sqliteDriver } from "./sqlite.ts";
 import type { DriverInfo } from "./types.ts";
 
@@ -14,6 +19,9 @@ export const catalog: readonly DriverInfo[] = [
   mysqlDriver.info,
   mariadbDriver.info,
   sqliteDriver.info,
+  postgresSocketDriver.info,
+  mysqlSocketDriver.info,
+  mariadbSocketDriver.info,
   {
     id: "redis",
     name: "Redis",

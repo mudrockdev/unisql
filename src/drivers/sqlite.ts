@@ -5,11 +5,15 @@ import type {
   ColumnInfo,
   ConnectRequest,
   Driver,
+  IndexInfo,
+  KeyInfo,
   RelationalSession,
   ResultColumn,
   ResultSet,
+  RoutineInfo,
   TableInfo,
   TableRef,
+  TriggerInfo,
 } from "./types.ts";
 
 export const sqliteDriver: Driver = {
@@ -17,6 +21,7 @@ export const sqliteDriver: Driver = {
     id: "sqlite",
     name: "SQLite",
     model: "relational",
+    dialect: "sqlite",
     capabilities: {
       schemas: true,
       views: true,
@@ -64,6 +69,31 @@ function wrap(error: unknown): DriverError {
 }
 
 const quoteIdent = (name: string) => `"${name.replaceAll('"', '""')}"`;
+
+/** A name as SQLite accepts it: quoted with "", ``, [] or bare. */
+const NAME = String.raw`(?:"(?:[^"]|"")*"|\`(?:[^\`]|\`\`)*\`|\[[^\]]*\]|[^\s.(]+)`;
+const TRIGGER_HEAD = new RegExp(
+  String.raw`^\s*CREATE\s+(?:TEMP(?:ORARY)?\s+)?TRIGGER\s+(?:IF\s+NOT\s+EXISTS\s+)?${NAME}(?:\s*\.\s*${NAME})?\s*(BEFORE|AFTER|INSTEAD\s+OF)?\s*(DELETE|INSERT|UPDATE)\b`,
+  "i",
+);
+
+/** When and on what a trigger fires, read from its `CREATE TRIGGER` text. */
+export function triggerShape(
+  sql: string,
+): Pick<TriggerInfo, "timing" | "events"> {
+  const match = TRIGGER_HEAD.exec(sql);
+  const timing = (match?.[1] ?? "BEFORE").toUpperCase().replace(/\s+/, " ");
+  const event = (match?.[2] ?? "").toUpperCase();
+  return {
+    timing: timing as TriggerInfo["timing"],
+    events: event ? [event as TriggerInfo["events"][number]] : [],
+  };
+}
+
+/** The `WHERE` of a partial index, from its `CREATE INDEX` text. */
+export function partialPredicate(sql: string): string | null {
+  return /\)\s*WHERE\s+([\s\S]+?)\s*;?\s*$/i.exec(sql)?.[1] ?? null;
+}
 
 export class SqliteSession implements RelationalSession {
   readonly model = "relational" as const;
@@ -182,6 +212,143 @@ export class SqliteSession implements RelationalSession {
     } catch (error) {
       throw wrap(error);
     }
+  }
+
+  /** The primary key, `UNIQUE` constraints and foreign keys. SQLite doesn't keep their names. */
+  async listKeys({ schema = "main", name }: TableRef): Promise<KeyInfo[]> {
+    try {
+      const keys: KeyInfo[] = [];
+      const pk = this.db
+        .query<{ name: string }, [string, string]>(
+          "SELECT name FROM pragma_table_info(?, ?) WHERE pk > 0 ORDER BY pk",
+        )
+        .all(name, schema);
+      if (pk.length > 0)
+        keys.push({
+          name: null,
+          kind: "primary",
+          columns: pk.map((c) => c.name),
+        });
+      for (const index of this.#indexList(schema, name)) {
+        if (index.origin !== "u") continue;
+        keys.push({
+          name: null,
+          kind: "unique",
+          columns: this.#indexColumns(schema, index.name),
+        });
+      }
+      const fks = new Map<number, KeyInfo>();
+      for (const fk of this.db
+        .query<
+          { id: number; table: string; from: string; to: string | null },
+          [string, string]
+        >(
+          'SELECT id, "table", "from", "to" FROM pragma_foreign_key_list(?, ?) ORDER BY id, seq',
+        )
+        .all(name, schema)) {
+        let key = fks.get(fk.id);
+        if (!key) {
+          key = {
+            name: null,
+            kind: "foreign",
+            columns: [],
+            references: { schema, table: fk.table, columns: [] },
+          };
+          fks.set(fk.id, key);
+          keys.push(key);
+        }
+        key.columns.push(fk.from);
+        if (fk.to !== null) key.references!.columns.push(fk.to);
+      }
+      return keys;
+    } catch (error) {
+      throw wrap(error);
+    }
+  }
+
+  async listIndexes({ schema = "main", name }: TableRef): Promise<IndexInfo[]> {
+    try {
+      return this.#indexList(schema, name).map((index) => ({
+        name: index.name,
+        columns: this.#indexColumns(schema, index.name),
+        unique: index.unique === 1,
+        primary: index.origin === "pk",
+        predicate: index.partial
+          ? partialPredicate(
+              this.db
+                .query<{ sql: string | null }, [string]>(
+                  `SELECT sql FROM ${quoteIdent(schema)}.sqlite_schema WHERE type = 'index' AND name = ?`,
+                )
+                .get(index.name)?.sql ?? "",
+            )
+          : null,
+      }));
+    } catch (error) {
+      throw wrap(error);
+    }
+  }
+
+  #indexList(schema: string, table: string) {
+    return this.db
+      .query<
+        { name: string; unique: number; origin: string; partial: number },
+        [string, string]
+      >(
+        'SELECT name, "unique", origin, partial FROM pragma_index_list(?, ?) ORDER BY name',
+      )
+      .all(table, schema);
+  }
+
+  /** Key columns in order; an expression shows as `(expression)`, since SQLite doesn't return its text. */
+  #indexColumns(schema: string, index: string): string[] {
+    return this.db
+      .query<{ name: string | null }, [string, string]>(
+        "SELECT name FROM pragma_index_xinfo(?, ?) WHERE key = 1 ORDER BY seqno",
+      )
+      .all(index, schema)
+      .map((c) => c.name ?? "(expression)");
+  }
+
+  async tableDdl({ schema = "main", name }: TableRef): Promise<string> {
+    try {
+      const rows = this.db
+        .query<{ sql: string }, [string]>(
+          `SELECT sql FROM ${quoteIdent(schema)}.sqlite_schema
+           WHERE tbl_name = ? AND sql IS NOT NULL
+           ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'view' THEN 0 WHEN 'index' THEN 1 ELSE 2 END, name`,
+        )
+        .all(name);
+      return rows.map((r) => `${r.sql};`).join("\n\n");
+    } catch (error) {
+      throw wrap(error);
+    }
+  }
+
+  async listRoutines(): Promise<RoutineInfo[]> {
+    return [];
+  }
+
+  async listTriggers(schema = "main"): Promise<TriggerInfo[]> {
+    try {
+      return this.db
+        .query<{ name: string; table: string; sql: string | null }, []>(
+          `SELECT name, tbl_name AS "table", sql FROM ${quoteIdent(schema)}.sqlite_schema
+           WHERE type = 'trigger' ORDER BY name`,
+        )
+        .all()
+        .map((r) => ({
+          schema,
+          name: r.name,
+          table: r.table,
+          ...triggerShape(r.sql ?? ""),
+        }));
+    } catch (error) {
+      throw wrap(error);
+    }
+  }
+
+  quoteIdent(name: string): string {
+    return quoteIdent(name);
   }
 
   qualifiedName({ schema, name }: TableRef): string {

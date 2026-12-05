@@ -1,6 +1,9 @@
 # MySQL for local testing and the integration suite.
 #   docker compose -f docker-compose-mysql.yaml up -d --wait
 #   UNISQL_TEST_MYSQL=mysql://unisql:unisql@localhost:13306/unisql bun test tests/integration
+# The unix socket is shared on the host (Linux only: Docker Desktop can't pass sockets through):
+#   UNISQL_TEST_MYSQL_SOCKET=/tmp/unisql-sockets/mysql/mysqld.sock
+# The seed's `peer` user has no password and can only log in through the socket.
 # MYSQL_VERSION picks another tested version (8.0, 8.4, 9.x).
 services:
   mysql:
@@ -14,6 +17,8 @@ services:
       - "13306:3306"
     volumes:
       - ./docker/mysql:/docker-entrypoint-initdb.d:ro
+      # outside the repository: the entrypoint gives the directory to the container's user
+      - /tmp/unisql-sockets/mysql:/var/run/mysqld
     tmpfs:
       - /var/lib/mysql
     healthcheck:

@@ -18,6 +18,8 @@ export function createCommands(state: AppState): AppCommand[] {
   const isConnected = () =>
     state.sessions.has(state.selectedConnectionId ?? "");
   const hasTab = () => state.activeTab !== undefined;
+  const queryTab = () => state.activeTab?.kind === "query";
+  const hasResults = () => (state.activeTab?.resultIds.length ?? 0) > 1;
 
   return [
     // app
@@ -91,12 +93,26 @@ export function createCommands(state: AppState): AppCommand[] {
     },
     {
       id: "connection.refresh",
-      label: "Refresh tables",
+      label: "Refresh schema explorer",
       group: "Connection",
       enabled: isConnected,
       run: () =>
         state.selectedConnectionId &&
         state.refreshExplorer(state.selectedConnectionId),
+    },
+    {
+      id: "explorer.filter",
+      label: "Filter tables and other objects by name",
+      group: "Explorer",
+      enabled: () => state.explorer.size > 0,
+      run: () => state.openExplorerFilter(),
+    },
+    {
+      id: "explorer.clearFilter",
+      label: "Clear the explorer filter",
+      group: "Explorer",
+      enabled: () => state.explorerFilter !== "",
+      run: () => state.clearExplorerFilter(),
     },
     {
       id: "credentials.move",
@@ -117,17 +133,85 @@ export function createCommands(state: AppState): AppCommand[] {
     },
     {
       id: "query.run",
-      label: "Run query",
+      label: "Run the statement under the cursor, or the selection",
       group: "Query",
-      enabled: hasTab,
-      run: () => state.runQuery(),
+      enabled: queryTab,
+      run: () => state.runQuery(undefined, "current"),
+    },
+    {
+      id: "query.runAll",
+      label: "Run every statement in the editor",
+      group: "Query",
+      enabled: queryTab,
+      run: () => state.runQuery(undefined, "all"),
+    },
+    {
+      id: "query.cancel",
+      label: "Cancel the running query",
+      group: "Query",
+      enabled: () => state.canCancel(),
+      run: () => state.cancelQuery(),
     },
     {
       id: "query.more",
       label: "Load more rows",
       group: "Query",
-      enabled: hasTab,
+      enabled: () => state.activeResult() !== undefined,
       run: () => state.loadMore(),
+    },
+    {
+      id: "result.next",
+      label: "Next result",
+      group: "Query",
+      enabled: hasResults,
+      run: () => state.cycleResult(1),
+    },
+    {
+      id: "result.previous",
+      label: "Previous result",
+      group: "Query",
+      enabled: hasResults,
+      run: () => state.cycleResult(-1),
+    },
+    {
+      id: "history.open",
+      label: "Query history",
+      group: "History",
+      enabled: hasConnection,
+      run: () => (state.overlay = { kind: "history" }),
+    },
+    {
+      id: "history.clear",
+      label: "Clear this connection's query history",
+      group: "History",
+      enabled: hasConnection,
+      run: () => state.clearHistory(),
+    },
+    {
+      id: "history.clearAll",
+      label: "Clear the query history of every connection",
+      group: "History",
+      run: () => state.clearAllHistory(),
+    },
+    {
+      id: "table.structure",
+      label: "Show the table's structure",
+      group: "Explorer",
+      enabled: () => state.selectedTable !== null,
+      run: () => {
+        const selected = state.selectedTable;
+        if (selected)
+          return state
+            .openStructure(selected.connectionId, selected.table)
+            .then(() => state.focusOn("results"));
+      },
+    },
+    {
+      id: "table.reloadStructure",
+      label: "Reload the structure",
+      group: "Explorer",
+      enabled: () => state.activeTab?.kind === "structure",
+      run: () => state.loadStructure(),
     },
     {
       id: "tab.close",

@@ -24,6 +24,8 @@ export interface Connection {
   credentials: CredentialMode;
   /** Driver-specific, non-secret settings: host, port, database, user, path, … */
   options: Record<string, OptionValue>;
+  /** False turns query history off for this connection. */
+  history?: boolean;
 }
 
 export interface ConnectionsDoc {
@@ -61,12 +63,15 @@ export const connectionsFile: VersionedFile<ConnectionsDoc> = {
       if (typeof options !== "object" || Array.isArray(options)) {
         throw new ConfigError(`${where}: options must be an object`);
       }
+      if (c.history !== undefined && typeof c.history !== "boolean")
+        throw new ConfigError(`${where}: history must be true or false`);
       return {
         id: c.id,
         name: c.name,
         driver: c.driver,
         credentials,
         options,
+        ...(c.history === false ? { history: false } : {}),
       };
     });
     return { connections };

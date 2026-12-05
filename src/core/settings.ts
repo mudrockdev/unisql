@@ -14,6 +14,10 @@ export interface Settings {
     /** Lock the master password again after this many idle minutes; 0 never locks. */
     lockAfterMinutes: number;
   };
+  history: {
+    /** Statements kept per connection; older ones are deleted. 0 keeps none. */
+    maxEntries: number;
+  };
 }
 
 export const DEFAULT_LOG_MAX_SIZE = "256MB";
@@ -24,6 +28,7 @@ export const settingsFile: VersionedFile<Settings> = {
   defaults: () => ({
     logging: { maxSize: DEFAULT_LOG_MAX_SIZE },
     credentials: { lockAfterMinutes: 15 },
+    history: { maxEntries: 5000 },
   }),
   normalize(doc) {
     const defaults = settingsFile.defaults();
@@ -37,7 +42,17 @@ export const settingsFile: VersionedFile<Settings> = {
         "settings.json: credentials.lockAfterMinutes must be a number ≥ 0",
       );
     }
-    return { logging: { maxSize }, credentials: { lockAfterMinutes } };
+    const maxEntries = doc.history?.maxEntries ?? defaults.history.maxEntries;
+    if (!Number.isInteger(maxEntries) || maxEntries < 0) {
+      throw new ConfigError(
+        "settings.json: history.maxEntries must be a whole number ≥ 0",
+      );
+    }
+    return {
+      logging: { maxSize },
+      credentials: { lockAfterMinutes },
+      history: { maxEntries },
+    };
   },
 };
 

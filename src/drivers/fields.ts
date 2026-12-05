@@ -43,6 +43,27 @@ export const sqlFields = (port: number) =>
     { key: "user", label: "User", type: "text" },
   ]);
 
+/**
+ * A unix socket connection: no password field, so nothing is saved or asked for. The server
+ * decides by who the user is on this machine.
+ */
+export const socketFields = (placeholder: string): FieldSpec[] => [
+  {
+    key: "socket",
+    label: "Socket",
+    type: "path",
+    required: true,
+    placeholder,
+  },
+  { key: "database", label: "Database", type: "text" },
+  {
+    key: "user",
+    label: "User",
+    type: "text",
+    placeholder: "your login name",
+  },
+];
+
 export const kvFields = server(6379, [
   { key: "database", label: "Database index", type: "number", default: 0 },
   { key: "user", label: "User (ACL)", type: "text" },

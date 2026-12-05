@@ -263,17 +263,18 @@ connect without typing them again.
 ### 0.2 — Relational core
 
 - [x] PostgreSQL, MySQL and MariaDB drivers
-- [ ] Schema explorer tree: databases → schemas → tables / views / routines / triggers → columns,
+- [x] Schema explorer tree: databases → schemas → tables / views / routines / triggers → columns,
       keys, indexes; lazy loading, filtering, refresh
-- [ ] Data grid: virtualized rows and columns, streaming and paging, column resize, sort, quick
+- [x] Data grid: virtualized rows and columns, streaming and paging, column resize, sort, quick
       filter, NULL / binary / long-text display, cell and row detail view
-- [ ] Query editor: multi-line editing, SQL syntax highlighting, run statement under cursor / selection /
+- [x] Query editor: multi-line editing, SQL syntax highlighting, run statement under cursor / selection /
       all, statement splitting that handles `$$` blocks, `DELIMITER` and comments
-- [ ] One result tab per statement, with row count, timing and affected rows
-- [ ] Cancel a running query
-- [ ] Query history per connection in `state.db`, with full-text search, a size cap, a per-connection
+- [x] One result tab per statement, with row count, timing and affected rows
+- [x] Cancel a running query (PostgreSQL, MySQL, MariaDB; `bun:sqlite` runs a statement
+      synchronously, so a SQLite statement can't be interrupted)
+- [x] Query history per connection in `state.db`, with full-text search, a size cap, a per-connection
       off switch and a clear command
-- [ ] Table structure view: columns, types, defaults, keys, indexes, generated DDL
+- [x] Table structure view: columns, types, defaults, keys, indexes, generated DDL
 
 **Exit criteria:** the same explore → query → read workflow works on all four relational engines in
 the integration suite.
@@ -351,8 +352,13 @@ conformance kit and is usable from the UI with no special cases in the host.
 ### 0.7 — Connectivity
 
 - [ ] SSH tunnels: password, key, agent, jump hosts, `~/.ssh/config` host aliases
+- [ ] Local → SSH → remote unix socket (OpenSSH stream-local forwarding), for servers that
+      only listen on their socket; no database password, as with local sockets
 - [ ] TLS options for every network driver: mode, CA, client certificate and key
-- [ ] Unix sockets for PostgreSQL, MySQL, MariaDB, Redis and Valkey
+- [x] Unix sockets for PostgreSQL, MySQL and MariaDB: sockets on this machine are found and
+      offered as "(Socket)" engines, which connect without a password (peer / `auth_socket` /
+      `unix_socket` authentication); see "Local sockets" in AGENTS.md
+- [ ] Unix sockets for Redis and Valkey
 - [ ] Connect and query timeouts, keepalive, reconnect after a dropped connection
 - [ ] Several open sessions per connection (one per editor tab)
 - [ ] Pick the database or schema when connecting, and switch it without reconnecting

@@ -7,6 +7,9 @@ import type { OptionValue } from "../core/connections.ts";
 
 export type DataModel = "relational" | "document" | "keyvalue";
 
+/** The SQL a relational driver speaks, for splitting scripts and highlighting. */
+export type SqlDialect = "postgres" | "mysql" | "sqlite";
+
 /** What a driver supports. The UI only shows what is declared here. */
 export interface Capabilities {
   schemas: boolean;
@@ -39,6 +42,10 @@ export interface DriverInfo {
   id: string;
   name: string;
   model: DataModel;
+  /** Offered for new connections only when a local socket is found (see sockets.ts). */
+  detectedOnly?: boolean;
+  /** For relational drivers; scripts are split as PostgreSQL's when it isn't given. */
+  dialect?: SqlDialect;
   capabilities: Capabilities;
   fields: FieldSpec[];
 }
@@ -88,6 +95,44 @@ export interface ColumnInfo {
   primaryKey: boolean;
 }
 
+export interface RoutineInfo {
+  schema?: string;
+  name: string;
+  kind: "function" | "procedure";
+  /** The argument list as the engine writes it, e.g. `uid bigint`. */
+  arguments: string;
+  /** The return type; null for procedures. */
+  returns: string | null;
+}
+
+export interface TriggerInfo {
+  schema?: string;
+  name: string;
+  /** The table or view it fires on. */
+  table: string;
+  timing: "BEFORE" | "AFTER" | "INSTEAD OF";
+  events: ("INSERT" | "UPDATE" | "DELETE" | "TRUNCATE")[];
+}
+
+export interface KeyInfo {
+  /** Null when the engine doesn't name it (SQLite). */
+  name: string | null;
+  kind: "primary" | "unique" | "foreign";
+  columns: string[];
+  /** For foreign keys. `columns` is empty when the key points at the primary key implicitly. */
+  references?: { schema?: string; table: string; columns: string[] };
+}
+
+export interface IndexInfo {
+  name: string;
+  /** Column names; an expression is written as SQL. */
+  columns: string[];
+  unique: boolean;
+  primary: boolean;
+  /** The `WHERE` of a partial index. */
+  predicate: string | null;
+}
+
 export interface ResultColumn {
   name: string;
   type: string;
@@ -116,6 +161,17 @@ export interface RelationalSession extends Session {
   listSchemas(): Promise<string[]>;
   listTables(schema?: string): Promise<TableInfo[]>;
   listColumns(table: TableRef): Promise<ColumnInfo[]>;
+  /** Primary, unique and foreign keys of a table. */
+  listKeys(table: TableRef): Promise<KeyInfo[]>;
+  listIndexes(table: TableRef): Promise<IndexInfo[]>;
+  /** Functions and procedures; empty unless the `routines` capability is declared. */
+  listRoutines(schema?: string): Promise<RoutineInfo[]>;
+  /** Empty unless the `triggers` capability is declared. */
+  listTriggers(schema?: string): Promise<TriggerInfo[]>;
+  /** `CREATE` statements for a table or view, with its indexes and triggers. */
+  tableDdl(table: TableRef): Promise<string>;
+  /** A name quoted the engine's way. */
+  quoteIdent(name: string): string;
   /** The table's name as the engine's SQL spells it, quoted and qualified where needed. */
   qualifiedName(table: TableRef): string;
   /** Runs one statement. */

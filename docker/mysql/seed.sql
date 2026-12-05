@@ -96,5 +96,10 @@ BEGIN
 END//
 DELIMITER ;
 
+-- for the socket tests: no password, and 'localhost' is only reachable through the unix socket
+CREATE USER 'peer'@'localhost';
+GRANT ALL PRIVILEGES ON unisql.* TO 'peer'@'localhost';
+GRANT ALL PRIVILEGES ON sales.* TO 'peer'@'localhost';
+
 -- the compose healthcheck waits for this table
 CREATE TABLE seed_done (id INT);

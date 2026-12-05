@@ -11,6 +11,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { join } from "path";
 import { boot } from "../../src/app/core.ts";
+import { nodeId, tableKey } from "../../src/app/explorer.svelte.ts";
 import { AppState } from "../../src/app/state.svelte.ts";
 import { importConnection } from "../../src/core/connections.ts";
 import { MemoryKeyring } from "../../src/core/credentials.ts";
@@ -176,6 +177,100 @@ for (const engine of engines) {
       expect(columns[1]!.type.toLowerCase()).toMatch(/text|varchar/);
     });
 
+    test("lists keys and indexes", async () => {
+      const userKeys = await session.listKeys({ schema: main, name: "users" });
+      expect(userKeys.map((k) => [k.kind, k.columns])).toEqual([
+        ["primary", ["id"]],
+        ["unique", ["email"]],
+      ]);
+      const orderKeys = await session.listKeys({
+        schema: second,
+        name: "orders",
+      });
+      expect(orderKeys.find((k) => k.kind === "foreign")).toMatchObject({
+        columns: ["user_id"],
+        references: { schema: main, table: "users", columns: ["id"] },
+      });
+
+      const indexes = await session.listIndexes({
+        schema: second,
+        name: "orders",
+      });
+      expect(indexes[0]).toMatchObject({
+        primary: true,
+        unique: true,
+        columns: ["id"],
+      });
+      expect(indexes.find((i) => i.name === "orders_user_idx")).toMatchObject({
+        columns: ["user_id"],
+        unique: false,
+        primary: false,
+        predicate: null,
+      });
+      if (engine.driver === "postgres")
+        expect(
+          indexes.find((i) => i.name === "orders_status_idx")?.predicate,
+        ).toContain("<> 'done'");
+    });
+
+    test("lists routines and triggers", async () => {
+      const routines = await session.listRoutines(second);
+      const count = routines.find((r) => r.name === "order_count");
+      expect(count).toMatchObject({ schema: second, kind: "function" });
+      expect(count!.arguments).toContain("uid");
+      expect(count!.returns!.toLowerCase()).toMatch(/^bigint/); // MariaDB: bigint(20)
+      expect(routines.find((r) => r.name === "close_order")).toMatchObject({
+        kind: "procedure",
+        returns: null,
+      });
+
+      const triggers = await session.listTriggers(second);
+      const trigger = triggers.find((t) => t.name === "orders_lower_status");
+      expect(trigger).toMatchObject({
+        schema: second,
+        table: "orders",
+        timing: "BEFORE",
+      });
+      expect(trigger!.events).toContain("INSERT");
+    });
+
+    test("generates DDL for tables and views", async () => {
+      const ddl = await session.tableDdl({ schema: second, name: "orders" });
+      expect(ddl).toMatch(/CREATE TABLE [`"]?(sales[`"]?\.[`"]?)?orders/);
+      expect(ddl).toContain("FOREIGN KEY");
+      expect(ddl).toContain("orders_user_idx");
+      expect(ddl).toContain("CREATE TRIGGER");
+      expect(ddl).toContain("orders_lower_status");
+      const view = await session.tableDdl({
+        schema: main,
+        name: "active_users",
+      });
+      expect(view).toMatch(/CREATE .*VIEW/);
+      expect(view.toLowerCase()).toContain("users");
+
+      if (engine.driver === "postgres") {
+        // the DDL recreates the table: drop it and run the DDL in a transaction, then roll back
+        const { splitStatements } = await import("../../src/app/sql.ts");
+        await session.execute("BEGIN");
+        try {
+          await session.execute("DROP TABLE sales.orders CASCADE");
+          for (const statement of splitStatements(ddl, "postgres"))
+            (await session.execute(statement.text)).close();
+          expect(await all("SELECT count(*) FROM sales.orders")).toEqual([[0]]);
+          const again = await session.tableDdl({
+            schema: second,
+            name: "orders",
+          });
+          expect(again).toBe(ddl);
+        } finally {
+          await session.execute("ROLLBACK");
+        }
+        expect(await all("SELECT count(*) > 0 FROM sales.orders")).toEqual([
+          [true],
+        ]);
+      }
+    });
+
     test("pages through a large result", async () => {
       const result = await session.execute(
         `SELECT id, name FROM ${main}.users ORDER BY id`,
@@ -312,6 +407,147 @@ for (const engine of engines) {
       expect(error).toBeInstanceOf(DriverError);
     });
 
+    test("explore → query → read through the app state", async () => {
+      const tmp = tempDataDir();
+      const core = await boot({
+        root: tmp.root,
+        logging: false,
+        keyring: new MemoryKeyring(),
+      });
+      const ui = new FakeUi();
+      const state = new AppState(core, ui);
+      try {
+        const draft = state.newDraft(engine.driver);
+        draft.name = "it";
+        draft.options = { ...draft.options, ...imported!.options };
+        draft.secrets = imported!.credentials;
+        draft.credentials = "local";
+        const { id } = (await state.saveConnection(draft))!;
+        await state.connect(id);
+        const explorer = state.explorer.get(id)!;
+        expect([...explorer.schemas]).toEqual(
+          expect.arrayContaining([main, second]),
+        );
+        expect(explorer.flat).toBe(false);
+
+        state.setExpanded(nodeId("schema", id, second), true);
+        state.setExpanded(nodeId("table", id, second, "orders"), true);
+        await state.loadExplorerNodes(state.explorerExpanded);
+        const objects = explorer.objects.get(second)!;
+        expect(objects.tables.map((t) => t.name)).toContain("orders");
+        expect(objects.routines.map((r) => r.name)).toEqual(
+          expect.arrayContaining(["order_count", "close_order"]),
+        );
+        expect(objects.triggers.map((t) => t.name)).toEqual([
+          "orders_lower_status",
+        ]);
+        const details = explorer.details.get(
+          tableKey({ schema: second, name: "orders" }),
+        )!;
+        expect(details.columns.map((c) => c.name)).toEqual([
+          "id",
+          "user_id",
+          "total",
+          "status",
+          "placed",
+        ]);
+        expect(details.keys.map((k) => k.kind)).toEqual(["primary", "foreign"]);
+
+        // a filter finds tables in schemas that weren't opened
+        await state.setExplorerFilter("all_ty");
+        expect(explorer.objects.get(main)!.tables.map((t) => t.name)).toContain(
+          "all_types",
+        );
+
+        await state.openTable(id, { schema: second, name: "orders" });
+        const view = state.activeResult()!;
+        expect(view.columns.map((c) => c.name)).toContain("status");
+        expect(view.rows).toHaveLength(500);
+        expect(ui.errors).toEqual([]);
+      } finally {
+        await state.disconnectAll();
+        core.close();
+        tmp.cleanup();
+      }
+    });
+
+    test("scripts, cancelling and structure through the app state", async () => {
+      const tmp = tempDataDir();
+      const core = await boot({
+        root: tmp.root,
+        logging: false,
+        keyring: new MemoryKeyring(),
+      });
+      const ui = new FakeUi();
+      const state = new AppState(core, ui);
+      try {
+        const draft = state.newDraft(engine.driver);
+        draft.name = "it";
+        draft.options = { ...draft.options, ...imported!.options };
+        draft.secrets = imported!.credentials;
+        draft.credentials = "local";
+        const { id } = (await state.saveConnection(draft))!;
+
+        // a script with a routine body, split the engine's way
+        const script =
+          engine.driver === "postgres"
+            ? `CREATE TEMPORARY TABLE t (v int);
+CREATE FUNCTION pg_temp.f() RETURNS int LANGUAGE plpgsql AS $$
+BEGIN
+  INSERT INTO t VALUES (1); INSERT INTO t VALUES (2);
+  RETURN 1;
+END $$;
+SELECT pg_temp.f();
+SELECT count(*) AS n FROM t;`
+            : `CREATE TEMPORARY TABLE t (v INT);
+DROP PROCEDURE IF EXISTS fill_t;
+DELIMITER //
+CREATE PROCEDURE fill_t()
+BEGIN
+  INSERT INTO t VALUES (1); INSERT INTO t VALUES (2);
+END//
+DELIMITER ;
+CALL fill_t();
+DROP PROCEDURE fill_t;
+SELECT count(*) AS n FROM t;`;
+        const tab = state.newQueryTab(id, script)!;
+        await state.runQuery(tab.id, "all");
+        expect(tab.error).toBeNull();
+        const results = state.resultsOf(tab.id);
+        expect(results.every((r) => r.status === "done")).toBe(true);
+        expect(state.activeResult(tab.id)!.rows).toEqual([[2]]);
+
+        // cancel stops the running statement and the ones after it
+        tab.sql = `${engine.sleep(20)}; SELECT 'after'`;
+        const running = state.runQuery(tab.id, "all");
+        await Bun.sleep(300);
+        expect(tab.running).toBe(true);
+        expect(state.canCancel(tab.id)).toBe(true);
+        await state.cancelQuery(tab.id);
+        await running;
+        expect(state.resultsOf(tab.id).map((r) => r.status)).toEqual([
+          "cancelled",
+        ]);
+        expect(tab.error).toBeNull();
+        // the session still works
+        tab.sql = "SELECT 1 AS one";
+        await state.runQuery(tab.id);
+        expect(state.activeResult(tab.id)!.rows).toEqual([[1]]);
+
+        await state.openStructure(id, { schema: second, name: "orders" });
+        const structure = state.structures.get(state.activeTabId!)!;
+        if (!structure || "error" in structure) throw new Error("no structure");
+        expect(structure.columns.map((c) => c.name)).toContain("user_id");
+        expect(structure.ddl).toContain("FOREIGN KEY");
+        expect(core.history.search(id, "count").length).toBeGreaterThan(0);
+        expect(ui.errors).toEqual([]);
+      } finally {
+        await state.disconnectAll();
+        core.close();
+        tmp.cleanup();
+      }
+    });
+
     test("logs never contain query text, data or engine messages", async () => {
       const marker = "zq-marker-91c2";
       const tmp = tempDataDir();
@@ -335,16 +571,15 @@ for (const engine of engines) {
         `SELECT '${marker}-literal' AS v`,
       )!;
       await state.runQuery(tab.id);
-      expect(state.results.get(tab.id)!.rows).toEqual([[`${marker}-literal`]]);
+      expect(state.activeResult(tab.id)!.rows).toEqual([[`${marker}-literal`]]);
       tab.sql = `SELECT * FROM ${main}.users WHERE email = '${marker}' AND nope = 1`;
       await state.runQuery(tab.id);
       expect(tab.error?.message).toContain("nope");
       await state.openTable(connection.id, {
         schema: main,
         name: "users",
-        kind: "table",
       });
-      expect(state.results.get(state.activeTabId!)!.rows).toHaveLength(500);
+      expect(state.activeResult()!.rows).toHaveLength(500);
 
       await state.disconnectAll();
       core.close();
@@ -358,3 +593,84 @@ for (const engine of engines) {
     });
   });
 }
+
+// SQLite needs no server, so it always runs: the same explore → query → read workflow
+describe("SQLite", () => {
+  test("explore → query → read through the app state", async () => {
+    const tmp = tempDataDir();
+    const core = await boot({
+      root: tmp.root,
+      logging: false,
+      keyring: new MemoryKeyring(),
+    });
+    const ui = new FakeUi();
+    const state = new AppState(core, ui);
+    try {
+      const { Database } = await import("bun:sqlite");
+      const main = join(tmp.root, "main.db");
+      const sales = join(tmp.root, "sales.db");
+      const db = new Database(main, { create: true });
+      db.run(`CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT UNIQUE);
+        CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users (id),
+          total REAL, status TEXT DEFAULT 'new');
+        CREATE INDEX orders_user_idx ON orders (user_id);
+        CREATE TRIGGER orders_lower_status BEFORE INSERT ON orders BEGIN SELECT 1; END;
+        CREATE VIEW active_users AS SELECT id, name FROM users;
+        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000)
+        INSERT INTO users (name, email) SELECT 'user ' || i, 'u' || i || '@x' FROM n;
+        INSERT INTO orders (user_id, total) SELECT id, id * 1.5 FROM users;`);
+      db.close();
+      const salesDb = new Database(sales, { create: true });
+      salesDb.run("CREATE TABLE invoices (id INTEGER PRIMARY KEY)");
+      salesDb.close();
+
+      await state.openTarget(main);
+      const id = state.connections[0]!.id;
+      const explorer = state.explorer.get(id)!;
+      expect(explorer.flat).toBe(true);
+      const tab = state.newQueryTab(id, `ATTACH DATABASE '${sales}' AS sales`)!;
+      await state.runQuery(tab.id);
+      expect([...explorer.schemas]).toEqual(["main", "sales"]);
+
+      state.setExpanded(nodeId("schema", id, "main"), true);
+      state.setExpanded(nodeId("table", id, "main", "orders"), true);
+      await state.loadExplorerNodes(state.explorerExpanded);
+      const objects = explorer.objects.get("main")!;
+      expect(objects.tables.map((t) => t.name)).toEqual([
+        "orders",
+        "users",
+        "active_users",
+      ]);
+      expect(objects.triggers.map((t) => t.name)).toEqual([
+        "orders_lower_status",
+      ]);
+      const details = explorer.details.get(
+        tableKey({ schema: "main", name: "orders" }),
+      )!;
+      expect(details.keys.map((k) => k.kind)).toEqual(["primary", "foreign"]);
+      expect(details.indexes.map((i) => i.name)).toEqual(["orders_user_idx"]);
+
+      await state.setExplorerFilter("invo");
+      expect(explorer.objects.get("sales")!.tables.map((t) => t.name)).toEqual([
+        "invoices",
+      ]);
+
+      await state.openTable(id, { schema: "main", name: "orders" });
+      const view = state.activeResult()!;
+      expect(view.columns.map((c) => c.name)).toEqual([
+        "id",
+        "user_id",
+        "total",
+        "status",
+      ]);
+      expect(view.rows).toHaveLength(500);
+      await state.loadMore();
+      expect(state.activeResult()!.rows).toHaveLength(1000);
+      expect(ui.errors).toEqual([]);
+    } finally {
+      await state.disconnectAll();
+      core.close();
+      tmp.cleanup();
+    }
+  });
+});

@@ -8,6 +8,7 @@
  * server wrote them (Bun's own parsing turns timestamps into `Date`s and drops microseconds).
  */
 import { SQL } from "bun";
+import { userInfo } from "os";
 import type { OptionValue } from "../core/connections.ts";
 import { DriverError } from "./errors.ts";
 import type { Cell, ConnectRequest, ResultColumn, ResultSet } from "./types.ts";
@@ -47,15 +48,40 @@ export function tlsMode(options: Record<string, OptionValue>): TlsMode {
   return "prefer";
 }
 
+/** The login name, which socket authentication (peer, auth_socket, unix_socket) expects as the user. */
+export function loginName(
+  env: Record<string, string | undefined> = process.env,
+): string {
+  // os.userInfo: Bun has no API for the current user
+  return env.USER || env.LOGNAME || userInfo().username;
+}
+
 /**
  * Options for `new SQL()` from a connection's settings. Without a user or a database, Bun's
  * defaults apply, as in `psql` and `mysql`: `PGUSER` / `USER`, then `postgres` or `root`.
+ *
+ * With a `socket` option the connection goes through that unix socket, without TLS or a
+ * password, and the user defaults to the login name.
  */
 export function clientOptions(
   adapter: "postgres" | "mysql" | "mariadb",
   { options, credentials }: ConnectRequest,
   defaultPort: number,
 ): Bun.SQL.PostgresOrMySQLOptions {
+  const socket = String(options.socket ?? "").trim();
+  if (socket) {
+    const database = String(options.database ?? "").trim();
+    return {
+      adapter,
+      path: socket,
+      username: String(options.user ?? "").trim() || loginName(),
+      password: "",
+      ...(database ? { database } : {}),
+      tls: false,
+      max: 1,
+      connectionTimeout: 15,
+    };
+  }
   const port = Number(options.port ?? defaultPort);
   if (!Number.isInteger(port) || port <= 0 || port > 65535)
     throw new DriverError(
