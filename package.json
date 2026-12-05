@@ -1,0 +1,39 @@
+{
+  "name": "unitui",
+  "version": "0.0.1",
+  "license": "GPL-3.0-or-later",
+  "author": "Ufuk Furkan Öztürk",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mudrockdev/unitui.git"
+  },
+  "homepage": "https://github.com/mudrockdev/unitui#readme",
+  "bugs": "https://github.com/mudrockdev/unitui/issues",
+  "type": "module",
+  "bin": {
+    "unitui": "dist/unitui.js"
+  },
+  "files": [
+    "dist/unitui.js"
+  ],
+  "engines": {
+    "bun": ">=1.4.5"
+  },
+  "packageManager": "bun@1.4.5",
+  "scripts": {
+    "dev": "bun --watch src/main.ts",
+    "start": "bun src/main.ts",
+    "test": "bun test",
+    "format": "bun fmt --write .",
+    "build:windows": "bun build.ts windows",
+    "build:linux": "bun build.ts linux",
+    "build:darwin": "bun build.ts darwin",
+    "build:npm": "bun build.ts npm",
+    "prepublishOnly": "bun run test && bun run build:npm"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "mudui": "^0.2.1",
+    "svelte": "^5.60.0"
+  }
+}
