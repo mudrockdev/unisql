@@ -3,22 +3,23 @@
 unisql is a keyboard-first terminal UI for relational, document and key-value databases, with
 external plugins for adding drivers and features.
 
-This document covers the road to 1.0. Versions before 1.0 may break config files, keybindings and the
-plugin protocol between minor releases. Each change will be listed in the release notes.
+This document covers the road to 1.0. Versions before 1.0 may break the files in the data
+directory, keybindings and the plugin protocol between minor releases. Every breaking change is
+listed in the release notes.
 
 ## Goals for 1.0
 
 **Databases supported at 1.0** (all first-party, shipped in the single executable):
 
-| Engine     | Data model  | Driver                    | Versions tested |
-| ---------- | ----------- | ------------------------- | --------------- |
-| PostgreSQL | relational  | `Bun.SQL`                 | 13 – 18         |
-| MySQL      | relational  | `Bun.SQL`                 | 8.0, 8.4, 9.x   |
-| MariaDB    | relational  | `Bun.SQL` (MySQL wire)    | 10.6, 10.11, 11 |
-| SQLite     | relational  | `bun:sqlite`              | 3.x (bundled)   |
-| Redis      | key-value   | `Bun.RedisClient`         | 7.x, 8.x        |
-| Valkey     | key-value   | `Bun.RedisClient`         | 8.x, 9.x        |
-| MongoDB    | document    | `mongodb` (bundled)       | 6.0, 7.0, 8.0   |
+| Engine     | Data model | Driver                 | Versions tested |
+| ---------- | ---------- | ---------------------- | --------------- |
+| PostgreSQL | relational | `Bun.SQL`              | 13 – 18         |
+| MySQL      | relational | `Bun.SQL`              | 8.0, 8.4, 9.x   |
+| MariaDB    | relational | `Bun.SQL` (MySQL wire) | 10.6, 10.11, 11 |
+| SQLite     | relational | `bun:sqlite`           | 3.x (bundled)   |
+| Redis      | key-value  | `Bun.RedisClient`      | 7.x, 8.x        |
+| Valkey     | key-value  | `Bun.RedisClient`      | 8.x, 9.x        |
+| MongoDB    | document   | `mongodb` (bundled)    | 6.0, 7.0, 8.0   |
 
 **Principles**
 
@@ -45,9 +46,9 @@ plugin protocol between minor releases. Each change will be listed in the releas
 - **Single binary, no runtime.** Executables for Linux, macOS and Windows, plus the npm package for
   Bun users.
 
-**Non-goals for 1.0:** a GUI, an ORM or migration framework, user/role administration, cluster
-management, and visual tools that don't work in a terminal (ER diagrams, drag-and-drop query
-builders).
+**Non-goals for 1.0:** a GUI, an ORM or migration framework for the user's databases, user/role
+administration, cluster management, and visual tools that don't work in a terminal (ER diagrams,
+drag-and-drop query builders).
 
 **Not planned at all:** AI features of any kind, and translations. The UI is English only.
 
@@ -55,11 +56,11 @@ builders).
 
 ```
 ┌──────────────────────────── UI (Svelte 5 + mudui) ────────────────────────────┐
-│ sidebar explorer │ tabs: editor / grid / document view / key view │ status bar │
+│ sidebar │ tabs: editor / grid / document view / key view │ status bar         │
 └──────────────────────────────────────┬────────────────────────────────────────┘
                                        │ commands, keybindings, events
 ┌──────────────────────────────────────┴────────────────────────────────────────┐
-│ core: connections, sessions, query runner, history, config, secrets, logging │
+│ core: connections, sessions, queries, history, settings, credentials, logs    │
 └──────────────────────────────────────┬────────────────────────────────────────┘
                                        │ Driver interface (TypeScript)
           ┌────────────────────────────┼─────────────────────────────┐
@@ -69,7 +70,9 @@ builders).
    valkey, mongodb
 ```
 
-**The driver interface** is split by data model:
+### Driver interface
+
+The driver interface is split by data model:
 
 - **Common:** `connect`, `ping`, `disconnect`, `cancel`, `capabilities`, `listDatabases`, server info.
 - **Relational:** schemas, tables, views, columns, keys, indexes, routines, triggers; `execute` that
@@ -82,7 +85,7 @@ builders).
 Drivers declare **capabilities** (schemas, views, routines, transactions, explain, read-only
 enforcement, TLS, SSH, unix sockets, …). The UI shows only what a driver declares.
 
-**Plugin protocol (v1)**
+### Plugin protocol (v1)
 
 - Newline-delimited JSON-RPC 2.0 on stdin/stdout. Plugins log to stderr, and unisql collects it
   into its own log. Plugins must follow the same logging rule as unisql, and the host also replaces
@@ -142,20 +145,24 @@ unisql asks where to keep them:
   Manager).
 - **Local credential store**, `credentials.db` in the data directory.
 
-The user can also choose not to save them and be asked on each connect. Values are encrypted before
-they are written to either store (AES-256-GCM, a fresh nonce per value, the connection id bound as
-associated data):
+The user can also choose not to save them and be asked on each connect, and can later move a
+connection's credentials from one store to the other.
 
-- **Without a master password**, the data key is random and kept in the OS keyring. If no keyring is
+Values are encrypted with a random 256-bit data key before they are written to either store
+(AES-256-GCM, a fresh nonce per value, the connection id bound as associated data). Where the data
+key lives depends on the master password:
+
+- **Without a master password**, the data key is kept in the OS keyring. If no keyring is
   available it goes in `credentials.key` next to `credentials.db`, and unisql says that this only
   protects against the database file leaking on its own.
 - **With a master password** (optional, can be set, changed or removed at any time), the data key is
-  wrapped with a key derived from the password with scrypt. unisql asks for it once per session, and
-  can lock again after an idle timeout. Changing or removing it re-wraps the data key; the stored
-  values don't have to be re-encrypted.
+  wrapped with a key derived from the password with scrypt and stored in `credentials.db`, whichever
+  store the credentials themselves are in. unisql asks for the password once per session, and
+  can lock again after an idle timeout. Changing it re-wraps the data key, and removing it moves the
+  data key back to the keyring (or `credentials.key`). Neither re-encrypts the stored values.
 
-There is no recovery for a forgotten master password: the saved credentials have to be entered
-again.
+There is no recovery for a forgotten master password. A reset deletes the saved credentials, and
+they have to be entered again.
 
 The OS keyring is shared by every data directory, so keyring entries are named after a random id
 that each data directory gets when it is created. A test run with `UNISQL_DIR=./unisqldata` never
@@ -247,6 +254,8 @@ Each milestone ends with a tagged release. A milestone is done when its exit cri
       against all of them
 
 **Exit criteria:** open a SQLite file, browse its tables, run `SELECT` and page through the result.
+Save a connection's credentials in each store, with and without a master password, restart, and
+connect without typing them again.
 
 ### 0.2 — Relational core
 
@@ -366,6 +375,9 @@ suite.
 - [ ] Themes: dark and light defaults, a 16-color fallback, `NO_COLOR` support
 - [ ] Session restore: open tabs, editor contents and layout
 
+**Exit criteria:** on every relational engine, write a query with autocomplete, format it, save it to
+`queries/` and run it; after a restart the same tabs and editor contents are back.
+
 ### 0.9 — Hardening and release candidates
 
 - [ ] Performance budgets checked in CI: start in under 150 ms, scroll a 1M-row result smoothly,
@@ -378,6 +390,9 @@ suite.
 - [ ] User guide, keybinding reference, plugin author guide
 - [ ] Release candidates published on npm and GitHub; package for Homebrew, AUR, Scoop and winget
 
+**Exit criteria:** every performance budget passes in CI, and a release candidate installs and runs
+from each of the listed channels.
+
 ### 1.0 — Stable
 
 Released when the 0.9 release candidates have had no blocker bugs for two weeks, and:
@@ -385,20 +400,21 @@ Released when the 0.9 release candidates have had no blocker bugs for two weeks,
 - Each feature in the matrix below works on every engine marked for it, and the integration suite
   covers it.
 - Plugin protocol v1 is frozen: 1.x releases only make additive changes.
-- Config files and the credential store written by 1.0 are read by every later 1.x release.
+- Everything 1.0 writes to the data directory (config files, `credentials.db`, `state.db`) is read
+  by every later 1.x release.
 
-| Feature                    | PG | MySQL | MariaDB | SQLite | Redis | Valkey | MongoDB |
-| -------------------------- | :-: | :---: | :-----: | :----: | :---: | :----: | :-----: |
-| Explore                    | ✓  |   ✓   |    ✓    |   ✓    |   ✓   |   ✓    |    ✓    |
-| Query / command editor     | ✓  |   ✓   |    ✓    |   ✓    |   ✓   |   ✓    |    ✓    |
-| Edit data                  | ✓  |   ✓   |    ✓    |   ✓    |   ✓   |   ✓    |    ✓    |
-| Export                     | ✓  |   ✓   |    ✓    |   ✓    |   ✓   |   ✓    |    ✓    |
-| Read-only mode             | ✓  |   ✓   |    ✓    |   ✓    |   ✓   |   ✓    |    ✓    |
-| Transactions               | ✓  |   ✓   |    ✓    |   ✓    |   —   |   —    |    —    |
-| Explain                    | ✓  |   ✓   |    ✓    |   ✓    |   —   |   —    |    ✓    |
-| Schema / index editing     | ✓  |   ✓   |    ✓    |   ✓    |   —   |   —    | indexes |
-| SSH tunnel                 | ✓  |   ✓   |    ✓    |   —    |   ✓   |   ✓    |    ✓    |
-| TLS                        | ✓  |   ✓   |    ✓    |   —    |   ✓   |   ✓    |    ✓    |
+| Feature                | PG  | MySQL | MariaDB | SQLite | Redis | Valkey | MongoDB |
+| ---------------------- | :-: | :---: | :-----: | :----: | :---: | :----: | :-----: |
+| Explore                |  ✓  |   ✓   |    ✓    |   ✓    |   ✓   |   ✓    |    ✓    |
+| Query / command editor |  ✓  |   ✓   |    ✓    |   ✓    |   ✓   |   ✓    |    ✓    |
+| Edit data              |  ✓  |   ✓   |    ✓    |   ✓    |   ✓   |   ✓    |    ✓    |
+| Export                 |  ✓  |   ✓   |    ✓    |   ✓    |   ✓   |   ✓    |    ✓    |
+| Read-only mode         |  ✓  |   ✓   |    ✓    |   ✓    |   ✓   |   ✓    |    ✓    |
+| Transactions           |  ✓  |   ✓   |    ✓    |   ✓    |   —   |   —    |    —    |
+| Explain                |  ✓  |   ✓   |    ✓    |   ✓    |   —   |   —    |    ✓    |
+| Schema / index editing |  ✓  |   ✓   |    ✓    |   ✓    |   —   |   —    | indexes |
+| SSH tunnel             |  ✓  |   ✓   |    ✓    |   —    |   ✓   |   ✓    |    ✓    |
+| TLS                    |  ✓  |   ✓   |    ✓    |   —    |   ✓   |   ✓    |    ✓    |
 
 ## After 1.0
 
