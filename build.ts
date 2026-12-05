@@ -8,7 +8,7 @@
  *
  * or the npm package's CLI, a single JavaScript file that runs on Bun:
  *
- *   bun run build:npm            (dist/unitui.js)
+ *   bun run build:npm            (dist/unisql.js)
  *
  * Output goes to dist/. Cross-compiling works from any platform.
  */

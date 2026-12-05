@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "unitui",
+      "name": "unisql",
       "devDependencies": {
         "@types/bun": "^1.4.5",
         "mudui": "^0.2.1",

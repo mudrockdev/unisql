@@ -1,17 +1,17 @@
-# unitui
+# unisql
 
-A terminal app built with [Svelte](https://svelte.dev) and [mudui](https://www.npmjs.com/package/mudui).
+A terminal UI for SQL databases, built with [Svelte](https://svelte.dev) and [mudui](https://www.npmjs.com/package/mudui).
 
 ## Install
 
 With [Bun](https://bun.sh) 1.4.5 or later:
 
 ```sh
-bun i -g unitui
+bun i -g unisql
 ```
 
 Without Bun, download a single executable for your platform from the
-[releases](https://github.com/mudrockdev/unitui/releases) (checksums in `SHA256SUMS`).
+[releases](https://github.com/mudrockdev/unisql/releases) (checksums in `SHA256SUMS`).
 
 ## Development
 
@@ -24,7 +24,7 @@ bun run format  # format the code
 bun run build:linux     # single executables in dist/
 bun run build:windows
 bun run build:darwin    # Apple Silicon; `bun run build:darwin x64` for Intel
-bun run build:npm       # the npm package's CLI, dist/unitui.js
+bun run build:npm       # the npm package's CLI, dist/unisql.js
 ```
 
 ### Releasing
@@ -32,7 +32,7 @@ bun run build:npm       # the npm package's CLI, dist/unitui.js
 Set `version` in `package.json` and commit, then:
 
 ```sh
-bun publish                                 # npm: runs the tests and builds dist/unitui.js first
+bun publish                                 # npm: runs the tests and builds dist/unisql.js first
 git tag v0.0.1 && git push origin v0.0.1    # GitHub: executables
 ```
 

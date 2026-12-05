@@ -52,7 +52,7 @@ jobs:
           bun build.ts windows x64
           bun build.ts darwin arm64
           bun build.ts darwin x64
-          cd dist && sha256sum unitui-* > SHA256SUMS
+          cd dist && sha256sum unisql-* > SHA256SUMS
 
       - name: Create the release
         env:
@@ -60,5 +60,5 @@ jobs:
         run: |
           flags=()
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then flags+=(--prerelease); fi
-          gh release create "$GITHUB_REF_NAME" dist/unitui-* dist/SHA256SUMS \
+          gh release create "$GITHUB_REF_NAME" dist/unisql-* dist/SHA256SUMS \
             --title "$GITHUB_REF_NAME" --generate-notes --verify-tag "${flags[@]}"

@@ -1,20 +1,21 @@
 {
-  "name": "unitui",
+  "name": "unisql",
   "version": "0.0.1",
+  "description": "A terminal UI for SQL databases",
   "license": "GPL-3.0-or-later",
   "author": "Ufuk Furkan Öztürk",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/mudrockdev/unitui.git"
+    "url": "git+https://github.com/mudrockdev/unisql.git"
   },
-  "homepage": "https://github.com/mudrockdev/unitui#readme",
-  "bugs": "https://github.com/mudrockdev/unitui/issues",
+  "homepage": "https://github.com/mudrockdev/unisql#readme",
+  "bugs": "https://github.com/mudrockdev/unisql/issues",
   "type": "module",
   "bin": {
-    "unitui": "dist/unitui.js"
+    "unisql": "dist/unisql.js"
   },
   "files": [
-    "dist/unitui.js"
+    "dist/unisql.js"
   ],
   "engines": {
     "bun": ">=1.4.5"
