@@ -1,0 +1,346 @@
+# Roadmap
+
+unisql is a keyboard-first terminal UI for relational, document and key-value databases, with
+external plugins for adding drivers and features.
+
+This document covers the road to 1.0. Versions before 1.0 may break config files, keybindings and the
+plugin protocol between minor releases. Each change will be listed in the release notes.
+
+## Goals for 1.0
+
+**Databases supported at 1.0** (all first-party, shipped in the single executable):
+
+| Engine     | Data model  | Driver                    | Versions tested |
+| ---------- | ----------- | ------------------------- | --------------- |
+| PostgreSQL | relational  | `Bun.SQL`                 | 13 – 18         |
+| MySQL      | relational  | `Bun.SQL`                 | 8.0, 8.4, 9.x   |
+| MariaDB    | relational  | `Bun.SQL` (MySQL wire)    | 10.6, 10.11, 11 |
+| SQLite     | relational  | `bun:sqlite`              | 3.x (bundled)   |
+| Redis      | key-value   | `Bun.RedisClient`         | 7.x, 8.x        |
+| Valkey     | key-value   | `Bun.RedisClient`         | 8.x, 9.x        |
+| MongoDB    | document    | `mongodb` (bundled)       | 6.0, 7.0, 8.0   |
+
+**Principles**
+
+- **One tool, three data models.** The UI adapts to the model: a table grid for rows, a document view
+  for documents, a key browser with type-aware editors for key-value stores. It doesn't force
+  documents or keys into a table.
+- **Keyboard first, mouse friendly.** Every action can be reached from the keyboard and the command
+  palette. Mouse and scroll wheel work where the terminal supports them.
+- **Built-in drivers use the plugin interface.** First-party drivers implement the same driver
+  interface that plugins implement over the wire. If a plugin can't do something a built-in driver
+  can, the interface needs fixing.
+- **Plugins in any language.** A plugin is an executable that speaks JSON-RPC 2.0 over stdin/stdout.
+  The TypeScript SDK is optional.
+- **Safe by default.** Saved credentials are always encrypted, whether they go to the OS keyring or
+  the local credential store, and an optional master password protects them further. Connections can
+  be marked read-only or production. Destructive statements ask for confirmation.
+- **Bun first.** Use Bun's built-in APIs before adding a dependency: `Bun.SQL`, `bun:sqlite`,
+  `Bun.RedisClient`, `Bun.secrets`, `Bun.file` / `Bun.write`, `Bun.spawn` for plugins, `Bun.Glob`,
+  `Bun.CryptoHasher` for plugin checksums, Web Crypto and Bun's `node:crypto` for encryption, and
+  `bun test`. A package is added only when Bun has nothing equivalent. At 1.0 that is the MongoDB
+  driver, pino and the UI stack (Svelte, mudui).
+- **Logs never contain sensitive data.** No credentials, and none of the user's data (see
+  [Logging](#logging)).
+- **Single binary, no runtime.** Executables for Linux, macOS and Windows, plus the npm package for
+  Bun users.
+
+**Non-goals for 1.0:** a GUI, an ORM or migration framework, user/role administration, cluster
+management, and visual tools that don't work in a terminal (ER diagrams, drag-and-drop query
+builders).
+
+**Not planned at all:** AI features of any kind, and translations. The UI is English only.
+
+## Architecture
+
+```
+┌──────────────────────────── UI (Svelte 5 + mudui) ────────────────────────────┐
+│ sidebar explorer │ tabs: editor / grid / document view / key view │ status bar │
+└──────────────────────────────────────┬────────────────────────────────────────┘
+                                       │ commands, keybindings, events
+┌──────────────────────────────────────┴────────────────────────────────────────┐
+│ core: connections, sessions, query runner, history, config, secrets, logging │
+└──────────────────────────────────────┬────────────────────────────────────────┘
+                                       │ Driver interface (TypeScript)
+          ┌────────────────────────────┼─────────────────────────────┐
+   built-in drivers           plugin host (RPC adapter)        future in-process
+   pg, mysql, mariadb,        spawns plugin executables,       extension points
+   sqlite, redis,             JSON-RPC 2.0 over stdio          (themes, exporters)
+   valkey, mongodb
+```
+
+**The driver interface** is split by data model:
+
+- **Common:** `connect`, `ping`, `disconnect`, `cancel`, `capabilities`, `listDatabases`, server info.
+- **Relational:** schemas, tables, views, columns, keys, indexes, routines, triggers; `execute` that
+  streams results and supports cancellation; DDL helpers; `explain`.
+- **Document:** collections, indexes, `find` (filter / projection / sort / skip / limit),
+  `aggregate`, insert / update / replace / delete, schema sampling.
+- **Key-value:** `scan` (pattern, type, cursor), `type` / `ttl` / `memoryUsage` per key, type-specific
+  reads and writes (string, hash, list, set, sorted set, stream, JSON), raw command execution.
+
+Drivers declare **capabilities** (schemas, views, routines, transactions, explain, read-only
+enforcement, TLS, SSH, unix sockets, …). The UI shows only what a driver declares.
+
+**Plugin protocol (v1)**
+
+- Newline-delimited JSON-RPC 2.0 on stdin/stdout. Plugins log to stderr, and unisql collects it
+  into its own log. Plugins must follow the same logging rule as unisql, and the host also replaces
+  any credential values it passed to the plugin with `[redacted]` before writing stderr to the log.
+- A `plugin.json` manifest gives the id, name, version, kind (`driver`, `theme`, `exporter`,
+  `command`), the executable for each platform, the data model, capabilities, connection form fields
+  and the protocol version.
+- A `handshake` call agrees on the protocol version and capabilities. `$/cancel` cancels a request
+  and `$/progress` reports progress on a long request.
+- One process per plugin per session, started lazily. The plugin exits when stdin reaches EOF.
+  Requests have timeouts. A plugin that crashes is restarted, and its failure stays inside the
+  connections that use it.
+- Plugins are found in `$XDG_DATA_HOME/unisql/plugins/` (`%APPDATA%\unisql\plugins\` on Windows).
+
+**Storage:** config in `$XDG_CONFIG_HOME/unisql/` (connections, keybindings, themes, settings), state
+in `$XDG_STATE_HOME/unisql/` (history, logs; see [Logging](#logging)). Connection files never
+contain credentials.
+
+**Credentials:** when a connection is saved with credentials (passwords, SSH key passphrases, TLS key
+passwords), unisql asks where to keep them:
+
+- **OS keyring** via `Bun.secrets` (macOS Keychain, Secret Service / libsecret, Windows Credential
+  Manager).
+- **Local credential store**, a SQLite database at `$XDG_DATA_HOME/unisql/credentials.db`
+  (`%APPDATA%\unisql\credentials.db` on Windows), created with `0600` permissions.
+
+The user can also choose not to save them and be asked on each connect. Values are encrypted before
+they are written to either store (AES-256-GCM, a fresh nonce per value, the connection id bound as
+associated data):
+
+- **Without a master password**, the data key is random and kept in the OS keyring. If no keyring is
+  available it goes in a `0600` key file next to `credentials.db`, and unisql says that this only
+  protects against the database file leaking on its own.
+- **With a master password** (optional, can be set, changed or removed at any time), the data key is
+  wrapped with a key derived from the password with scrypt. unisql asks for it once per session, and
+  can lock again after an idle timeout. Changing or removing it re-wraps the data key; the stored
+  values don't have to be re-encrypted.
+
+There is no recovery for a forgotten master password: the saved credentials have to be entered
+again.
+
+### Logging
+
+Logs are written with [pino](https://getpino.io) as JSON lines to `$XDG_STATE_HOME/unisql/logs/`
+(`%LOCALAPPDATA%\unisql\logs\` on Windows). The default level is `info`; `--debug` lowers it to
+`debug`.
+
+- **Size limit:** log files rotate, and the oldest files are deleted so the log directory stays under
+  **256 MB** by default. The limit is the `logging.maxSize` setting.
+- **In-process writing:** logs go through `pino.destination` and rotation is done by unisql, without
+  pino's worker-thread transports, so logging behaves the same in the compiled executable.
+
+**Never logged, at any level, including `--debug`:**
+
+- passwords, SSH passphrases, TLS key passwords, tokens, the master password and encryption keys
+- connection URLs with their credentials (they are logged with the credentials removed)
+- query and command text and their parameters, since literals can hold user data
+- row, document and key values, and clipboard contents
+- the text of engine error messages, since they can quote data (for example a duplicate key value).
+  The error code and class are logged; the full message is only shown in the UI
+
+**What is logged:** events (connect, disconnect, plugin start and exit), the connection id and
+driver, timings, row counts, error codes and stack traces from unisql's own code.
+
+**How it's enforced:** log calls take structured fields, never interpolated strings. pino's `redact`
+option covers known secret paths as a safety net. In CI, the integration suite runs with marker
+values as passwords, query literals and stored data, and fails if any marker shows up in a log
+file.
+
+## Milestones
+
+Each milestone ends with a tagged release. A milestone is done when its exit criteria pass in CI.
+
+### 0.1 — Foundations
+
+- [ ] App shell: sidebar, tab area, status bar, toasts, dialogs, resize handling
+- [ ] Command system: every action is a named command, reachable from the command palette
+- [ ] Keybinding layer with defaults, modes (normal / insert) and a help overlay
+- [ ] Config, state and plugin directories (XDG and Windows paths), versioned config with migrations
+- [ ] Connection manager: create, edit, duplicate, delete, test; group and color connections
+- [ ] Import connections from URLs (`postgres://`, `mysql://`, `redis://`, `rediss://`,
+      `mongodb://`, `mongodb+srv://`, file paths)
+- [ ] Saved credentials: choose OS keyring or local SQLite store per connection, or don't save and
+      ask on each connect; values encrypted in both stores
+- [ ] Optional master password: set, change, remove, lock on idle; reset flow that clears saved
+      credentials
+- [ ] Move a connection's credentials between the keyring and the local store
+- [ ] Draft of the `Driver` interface and capability model
+- [ ] SQLite driver (no server needed, so it's first): open, list tables, run a query, show rows
+- [ ] Logging with pino: rotation with a 256 MB default limit, `--debug`, redaction, and the CI check
+      that logs never contain sensitive data
+- [ ] `--version`, `--help`
+- [ ] CI on every push: format check, type check, tests. Docker Compose with every engine for
+      integration tests
+
+**Exit criteria:** open a SQLite file, browse its tables, run `SELECT` and page through the result.
+
+### 0.2 — Relational core
+
+- [ ] PostgreSQL, MySQL and MariaDB drivers
+- [ ] Schema explorer tree: databases → schemas → tables / views / routines / triggers → columns,
+      keys, indexes; lazy loading, filtering, refresh
+- [ ] Data grid: virtualized rows and columns, streaming and paging, column resize, sort, quick
+      filter, NULL / binary / long-text display, cell and row detail view
+- [ ] Query editor: multi-line editing, SQL syntax highlighting, run statement under cursor / selection /
+      all, statement splitting that handles `$$` blocks, `DELIMITER` and comments
+- [ ] One result tab per statement, with row count, timing and affected rows
+- [ ] Cancel a running query
+- [ ] Query history per connection, searchable
+- [ ] Table structure view: columns, types, defaults, keys, indexes, generated DDL
+
+**Exit criteria:** the same explore → query → read workflow works on all four relational engines in
+the integration suite.
+
+### 0.3 — Editing and data movement
+
+- [ ] Inline cell editing with a pending-changes buffer: review the SQL, then commit or discard
+- [ ] Insert, duplicate and delete rows. Editing needs a primary key or unique key; without one, the
+      table is read-only
+- [ ] Manual transaction mode: begin / commit / rollback, with the open transaction shown in the
+      status bar
+- [ ] JSON / JSONB cell viewer and editor (tree and raw)
+- [ ] Copy cells, rows or columns as TSV, CSV, JSON, Markdown or `INSERT` statements
+- [ ] Export results or whole tables to CSV, JSON, NDJSON and SQL, streamed to disk
+- [ ] Import CSV into a table with column mapping
+- [ ] Read-only connections, enforced with read-only transactions where the engine supports them
+- [ ] Production connections: color in the UI, confirmation for `UPDATE` / `DELETE` without `WHERE`,
+      `DROP` and `TRUNCATE`
+
+**Exit criteria:** edit, insert and delete rows on every relational engine, with the changes shown as
+SQL before they run.
+
+### 0.4 — Key-value: Redis and Valkey
+
+- [ ] Redis and Valkey drivers: password and ACL users, TLS, choosing a database index
+- [ ] Key browser: `SCAN` with pattern and type filters (never `KEYS`), a namespace tree split on a
+      configurable delimiter, and counts that load progressively
+- [ ] Type-aware views and editors: string (text / JSON / hex), hash, list, set, sorted set, stream,
+      and RedisJSON when the module is loaded
+- [ ] TTL display and editing, rename, delete, and bulk delete by pattern (with confirmation)
+- [ ] Large values: sizes come from `MEMORY USAGE` / `STRLEN` / `*LEN`; collections are read in
+      pages with `HSCAN` / `SSCAN` / `ZSCAN` / `LRANGE`
+- [ ] Command console with history, completion of command names and pretty-printed RESP3 replies
+- [ ] Server panel: `INFO` sections, keyspace, clients, slow log
+- [ ] Read-only mode that blocks write commands
+
+**Exit criteria:** browse 1M keys on a local server without the UI freezing, and edit every
+core data type.
+
+### 0.5 — Documents: MongoDB
+
+- [ ] MongoDB driver: standalone servers, replica sets, `mongodb+srv://`, TLS, auth sources
+- [ ] Explorer: databases → collections / views → indexes, with document counts and sizes
+- [ ] Document view with three modes: tree, JSON (Extended JSON v2) and a flattened table whose
+      columns come from sampling documents
+- [ ] Query bar: filter, projection, sort, limit, skip; results stream with paging
+- [ ] Aggregation pipeline editor, with the output of each stage previewable
+- [ ] Insert, edit, replace and delete documents, keeping BSON types (ObjectId, Date, Decimal128,
+      Int64, Binary)
+- [ ] Create and drop indexes
+- [ ] `explain` output for find and aggregate
+- [ ] Read-only mode for MongoDB connections
+
+**Exit criteria:** query, edit and aggregate on a replica set in the integration suite, and a
+document survives an edit round trip with its BSON types intact.
+
+### 0.6 — Plugin system
+
+The plugin system comes after all three data models are in, because the protocol can only be
+settled once the interface has been shaped by relational, document and key-value drivers.
+
+- [ ] Protocol v1 specification in `docs/plugins/`, plus a JSON Schema for `plugin.json`
+- [ ] Plugin host: discovery, manifest checks, lazy start, handshake, request timeouts, cancellation,
+      collecting stderr, restart after a crash
+- [ ] Driver plugins appear in the connection form, explorer and editors exactly like built-in
+      drivers, including custom connection fields
+- [ ] Theme plugins (declarative, no executable)
+- [ ] Exporter plugins (new export formats)
+- [ ] Command plugins: add commands to the palette that act on the current selection
+- [ ] Plugin manager: list, enable, disable, remove, show logs; install from a local folder or a
+      release URL, with checksums verified
+- [ ] `unisql plugin new` scaffolding for TypeScript; TypeScript SDK package
+- [ ] Example driver plugins in two languages other than TypeScript (e.g. Go and Python)
+- [ ] Conformance test kit that plugin authors run against their driver
+
+**Exit criteria:** a third-party driver plugin, written without the TypeScript SDK, passes the
+conformance kit and is usable from the UI with no special cases in the host.
+
+### 0.7 — Connectivity
+
+- [ ] SSH tunnels: password, key, agent, jump hosts, `~/.ssh/config` host aliases
+- [ ] TLS options for every network driver: mode, CA, client certificate and key
+- [ ] Unix sockets for PostgreSQL, MySQL, MariaDB, Redis and Valkey
+- [ ] Connect and query timeouts, keepalive, reconnect after a dropped connection
+- [ ] Several open sessions per connection (one per editor tab)
+- [ ] Pick the database or schema when connecting, and switch it without reconnecting
+
+**Exit criteria:** every engine connects through an SSH tunnel and through TLS in the integration
+suite.
+
+### 0.8 — Productivity
+
+- [ ] Schema-aware autocomplete: keywords, tables, columns, aliases, functions
+- [ ] SQL formatter with per-dialect settings
+- [ ] Saved queries and snippets, per connection or global, stored as plain files
+- [ ] `EXPLAIN` / `EXPLAIN ANALYZE` shown as an indented plan tree with costs, for PostgreSQL, MySQL,
+      MariaDB and SQLite
+- [ ] Table designer: create and alter tables, columns, indexes and foreign keys, with the DDL shown
+      before it runs
+- [ ] Open, edit and save `.sql` files; run a file
+- [ ] Customizable keybindings (`keybindings.json`), with a preset that uses vim-style motions
+- [ ] Themes: dark and light defaults, a 16-color fallback, `NO_COLOR` support
+- [ ] Session restore: open tabs, editor contents and layout
+
+### 0.9 — Hardening and release candidates
+
+- [ ] Performance budgets checked in CI: start in under 150 ms, scroll a 1M-row result smoothly,
+      browse 1M keys, open a 16 MB document
+- [ ] Memory limits for large results and values; truncate them with a way to load the rest
+- [ ] Tested in common terminals: Windows Terminal, iTerm2, Terminal.app, kitty, WezTerm, Alacritty,
+      GNOME Terminal, tmux and over SSH
+- [ ] Error messages: every driver error shows the engine's message and code, plus what to try next
+- [ ] Freeze plugin protocol v1 and the `plugin.json` format
+- [ ] User guide, keybinding reference, plugin author guide
+- [ ] Release candidates published on npm and GitHub; package for Homebrew, AUR, Scoop and winget
+
+### 1.0 — Stable
+
+Released when the 0.9 release candidates have had no blocker bugs for two weeks, and:
+
+- Each feature in the matrix below works on every engine marked for it, and the integration suite
+  covers it.
+- Plugin protocol v1 is frozen: 1.x releases only make additive changes.
+- Config files and the credential store written by 1.0 are read by every later 1.x release.
+
+| Feature                    | PG | MySQL | MariaDB | SQLite | Redis | Valkey | MongoDB |
+| -------------------------- | :-: | :---: | :-----: | :----: | :---: | :----: | :-----: |
+| Explore                    | ✓  |   ✓   |    ✓    |   ✓    |   ✓   |   ✓    |    ✓    |
+| Query / command editor     | ✓  |   ✓   |    ✓    |   ✓    |   ✓   |   ✓    |    ✓    |
+| Edit data                  | ✓  |   ✓   |    ✓    |   ✓    |   ✓   |   ✓    |    ✓    |
+| Export                     | ✓  |   ✓   |    ✓    |   ✓    |   ✓   |   ✓    |    ✓    |
+| Read-only mode             | ✓  |   ✓   |    ✓    |   ✓    |   ✓   |   ✓    |    ✓    |
+| Transactions               | ✓  |   ✓   |    ✓    |   ✓    |   —   |   —    |    —    |
+| Explain                    | ✓  |   ✓   |    ✓    |   ✓    |   —   |   —    |    ✓    |
+| Schema / index editing     | ✓  |   ✓   |    ✓    |   ✓    |   —   |   —    | indexes |
+| SSH tunnel                 | ✓  |   ✓   |    ✓    |   —    |   ✓   |   ✓    |    ✓    |
+| TLS                        | ✓  |   ✓   |    ✓    |   —    |   ✓   |   ✓    |    ✓    |
+
+## After 1.0
+
+Ideas, not commitments. Their order will depend on feedback.
+
+- **More drivers as plugins:** DuckDB, ClickHouse, SQL Server, CockroachDB, libSQL / Turso,
+  Cassandra / ScyllaDB, Elasticsearch / OpenSearch, Memcached, etcd, DynamoDB
+- **Redis / Valkey:** Cluster and Sentinel, Pub/Sub viewer, `MONITOR` view, Lua script editor
+- **MongoDB:** change stream viewer, schema analysis, validation rule editor
+- **Plugin registry:** search and install from inside the app, signed releases, update checks
+- **Data compare:** diff two tables or query results, generate a sync script
+- **Schema compare:** diff two schemas and generate migration DDL
+- **Notebooks:** query and Markdown cells saved as a file, with cells that reference each other
+- **Headless mode:** `unisql run <connection> <file>` for scripts and CI
