@@ -98,8 +98,8 @@ enforcement, TLS, SSH, unix sockets, …). The UI shows only what a driver decla
 - Plugins are found in `$XDG_DATA_HOME/unisql/plugins/` (`%APPDATA%\unisql\plugins\` on Windows).
 
 **Storage:** config in `$XDG_CONFIG_HOME/unisql/` (connections, keybindings, themes, settings), state
-in `$XDG_STATE_HOME/unisql/` (history, logs; see [Logging](#logging)). Connection files never
-contain credentials.
+in `$XDG_STATE_HOME/unisql/` (history, session, logs; see [Logging](#logging)). Connection files
+never contain credentials.
 
 **Credentials:** when a connection is saved with credentials (passwords, SSH key passphrases, TLS key
 passwords), unisql asks where to keep them:
@@ -123,6 +123,43 @@ associated data):
 
 There is no recovery for a forgotten master password: the saved credentials have to be entered
 again.
+
+### Local databases
+
+unisql keeps its own data in SQLite through `bun:sqlite`. There is no ORM or query builder (Drizzle
+and similar were considered): the schema is a few tables, FTS5 tables, triggers and pragmas need raw
+SQL anyway, and migrations must work inside the compiled executable without reading files from disk.
+`db.query<Row, Params>()` gives typed, cached prepared statements.
+
+| Data                                       | Where                                     | Format       |
+| ------------------------------------------ | ----------------------------------------- | ------------ |
+| Connections, settings, keybindings, themes | `$XDG_CONFIG_HOME/unisql/`                | plain files  |
+| Saved queries and snippets                 | `$XDG_CONFIG_HOME/unisql/` or per project | `.sql` files |
+| Encrypted credentials                      | `$XDG_DATA_HOME/unisql/credentials.db`    | SQLite       |
+| Query history                              | `$XDG_STATE_HOME/unisql/state.db`         | SQLite       |
+| Session restore (tabs, editor contents)    | `$XDG_STATE_HOME/unisql/session.json`     | JSON         |
+
+Anything a user might edit, diff or sync in their dotfiles stays a plain file. Credentials and state
+are separate databases, so clearing history never touches saved credentials.
+
+- **Opening:** WAL mode, a `busy_timeout` so several unisql instances can share the files, `STRICT`
+  tables, files created with `0600` permissions.
+- **Migrations:** an ordered list of SQL strings in the source, applied in one transaction, with the
+  version in `PRAGMA user_version`. A database written by a newer unisql is refused with a clear
+  error instead of being changed.
+- **`credentials.db`:** `meta` (the wrapped data key, scrypt salt and parameters, whether a master
+  password is set) and `credentials` (connection id, field, nonce, ciphertext, updated at).
+- **`state.db`:** `history` (connection id, database, text, started at, duration, row count, error
+  code) and an FTS5 index over the text, kept in sync with triggers. CI checks that FTS5 is available
+  in `bun:sqlite` on Linux, macOS and Windows; if it isn't on one of them, search falls back to
+  `LIKE` there.
+
+**History holds query text,** which the logging rules treat as sensitive. It is the user's own data and
+stays on their machine, but:
+
+- the number of entries kept per connection is capped (a setting)
+- each connection can turn history off, and it is off by default for production connections
+- a command clears history for one connection or all of them
 
 ### Logging
 
@@ -162,6 +199,8 @@ Each milestone ends with a tagged release. A milestone is done when its exit cri
 - [ ] Command system: every action is a named command, reachable from the command palette
 - [ ] Keybinding layer with defaults, modes (normal / insert) and a help overlay
 - [ ] Config, state and plugin directories (XDG and Windows paths), versioned config with migrations
+- [ ] Local database layer on `bun:sqlite`: open with the standard pragmas, `user_version`
+      migrations, refuse databases from newer versions
 - [ ] Connection manager: create, edit, duplicate, delete, test; group and color connections
 - [ ] Import connections from URLs (`postgres://`, `mysql://`, `redis://`, `rediss://`,
       `mongodb://`, `mongodb+srv://`, file paths)
@@ -175,8 +214,11 @@ Each milestone ends with a tagged release. A milestone is done when its exit cri
 - [ ] Logging with pino: rotation with a 256 MB default limit, `--debug`, redaction, and the CI check
       that logs never contain sensitive data
 - [ ] `--version`, `--help`
-- [ ] CI on every push: format check, type check, tests. Docker Compose with every engine for
-      integration tests
+- [ ] CI on every push: format check, type check, tests
+- [ ] Docker Compose files for local testing, one per engine (`docker-compose-postgres.yaml`,
+      `docker-compose-valkey.yaml`, …), each with seed data that covers the engine's types and
+      objects. A file is added when work on its driver starts, and CI runs the integration suite
+      against all of them
 
 **Exit criteria:** open a SQLite file, browse its tables, run `SELECT` and page through the result.
 
@@ -191,7 +233,8 @@ Each milestone ends with a tagged release. A milestone is done when its exit cri
       all, statement splitting that handles `$$` blocks, `DELIMITER` and comments
 - [ ] One result tab per statement, with row count, timing and affected rows
 - [ ] Cancel a running query
-- [ ] Query history per connection, searchable
+- [ ] Query history per connection in `state.db`, with full-text search, a size cap, a per-connection
+      off switch (off by default for production) and a clear command
 - [ ] Table structure view: columns, types, defaults, keys, indexes, generated DDL
 
 **Exit criteria:** the same explore → query → read workflow works on all four relational engines in
